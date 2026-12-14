@@ -20,7 +20,16 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.config import AppConfig, load_config, normalize_domain, normalize_domain_list, save_config  # noqa: E402
+from src import controller as ctrl_mod  # noqa: E402
+from src.config import (  # noqa: E402
+    AppConfig,
+    load_config,
+    normalize_domain,
+    normalize_domain_list,
+    parse_game_vpn_targets,
+    save_config,
+)
+from src.constants import PRIVATE_CIDRS, RUNTIME_DIR  # noqa: E402
 from src.pac_server import PacServer, generate_pac_script  # noqa: E402
 from src.runtime_manager import RuntimeManager  # noqa: E402
 from src.subscription import (  # noqa: E402
@@ -422,6 +431,168 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
         finally:
             ps1_path.unlink(missing_ok=True)
+
+
+class GameVpnTests(unittest.TestCase):
+    @staticmethod
+    def _find_xray_exe() -> Path | None:
+        for candidate in (XRAY_EXE, RUNTIME_DIR / "xray.exe"):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def test_parse_game_vpn_targets(self) -> None:
+        self.assertEqual(parse_game_vpn_targets(""), [])
+        self.assertEqual(parse_game_vpn_targets("   "), [])
+        self.assertEqual(
+            parse_game_vpn_targets("connect 198.51.100.12:27015"),
+            ["198.51.100.12/32"],
+        )
+        self.assertEqual(
+            parse_game_vpn_targets("connect 198.51.100.12:27015; password secret"),
+            ["198.51.100.12/32"],
+        )
+        self.assertEqual(
+            parse_game_vpn_targets("203.0.113.0/24, 192.0.2.50:27016, 203.0.113.0/24"),
+            ["203.0.113.0/24", "192.0.2.50/32"],
+        )
+        with self.assertRaises(ValueError):
+            parse_game_vpn_targets("not-an-ip-address")
+
+    def test_xray_tun_config_no_geo_excludes_vps_and_validates(self) -> None:
+        xray_bin = self._find_xray_exe()
+        for tun_routes, expect_tun_domain_rule in (
+            (None, True),
+            (["203.0.113.25/32"], False),
+        ):
+            cfg = build_xray_config(
+                [SAMPLE_XHTTP, SAMPLE_GRPC],
+                tun_enabled=True,
+                tun_routes=tun_routes,
+            )
+            serialized = json.dumps(cfg)
+            self.assertNotIn("geosite:", serialized)
+            self.assertNotIn("geoip:", serialized)
+
+            tun_inbounds = [ib for ib in cfg["inbounds"] if ib.get("protocol") == "tun"]
+            self.assertEqual(len(tun_inbounds), 1)
+            self.assertEqual(tun_inbounds[0]["settings"]["autoOutboundsInterface"], "auto")
+            self.assertEqual(
+                tun_inbounds[0]["settings"]["autoSystemRoutingTable"],
+                tun_routes or ["0.0.0.0/0"],
+            )
+
+            direct_ip_rule = cfg["routing"]["rules"][0]
+            self.assertEqual(direct_ip_rule["outboundTag"], "direct")
+            for cidr in PRIVATE_CIDRS:
+                self.assertIn(cidr, direct_ip_rule["ip"])
+            self.assertIn("198.51.100.10/32", direct_ip_rule["ip"])
+
+            has_tun_domain_rule = any(
+                r.get("inboundTag") == ["tun-in"] and r.get("outboundTag") == "direct"
+                for r in cfg["routing"]["rules"]
+            )
+            self.assertEqual(has_tun_domain_rule, expect_tun_domain_rule)
+
+            if xray_bin is not None:
+                res = subprocess.run(
+                    [str(xray_bin), "run", "-test", "-c", "stdin:"],
+                    input=serialized,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIn("Configuration OK.", res.stdout + res.stderr)
+
+    def test_ensure_wintun_copies_local_dll(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dll = root / "src" / "wintun.dll"
+            src_dll.parent.mkdir(parents=True)
+            src_dll.write_bytes(b"MZ" + b"\x00" * 150_000)
+
+            rm = RuntimeManager(runtime_dir=root / "runtime")
+            out = rm.ensure_wintun(extra_search_paths=[src_dll])
+            self.assertEqual(out, root / "runtime" / "wintun.dll")
+            self.assertTrue(out.is_file())
+            self.assertEqual(out.stat().st_size, 150_002)
+
+    def test_controller_set_game_vpn_lifecycle(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config.json"
+
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", lambda url: None),
+                patch.object(ctrl_mod, "set_antigravity_proxy", lambda *a, **kw: None),
+                patch.object(ctrl_mod, "extract_server_ips", lambda links: ["198.51.100.10"]),
+                patch.object(ctrl_mod, "is_admin", return_value=False),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.runtime = MagicMock()
+                ctrl.xray = MagicMock()
+                ctrl.zapret = MagicMock()
+                ctrl.pac_server = MagicMock()
+                ctrl.cfg.cached_vless_links = [SAMPLE_XHTTP]
+
+                with self.assertRaises(RuntimeError):
+                    ctrl.set_game_vpn(True)
+
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", lambda url: None),
+                patch.object(ctrl_mod, "set_antigravity_proxy", lambda *a, **kw: None),
+                patch.object(ctrl_mod, "extract_server_ips", lambda links: ["198.51.100.10"]),
+                patch.object(ctrl_mod, "is_admin", return_value=True),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.runtime = MagicMock()
+                ctrl.runtime.ensure_runtime.return_value = root
+                ctrl.runtime.xray_exe.return_value = root / "xray.exe"
+                ctrl.runtime.zapret_dir.return_value = root / "zapret"
+                ctrl.runtime.strategy_bat_path.return_value = root / "general (ALT11).bat"
+                ctrl.xray = MagicMock()
+                ctrl.xray.is_running.return_value = True
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.is_running.return_value = True
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.port = 17810
+                ctrl.pac_server.pac_url = "http://127.0.0.1:17810/proxy.pac?v=1"
+                ctrl.pac_server.is_running.return_value = True
+
+                with self.assertRaises(ValueError):
+                    ctrl.set_game_vpn(True)
+
+                statuses: list[tuple[str, str]] = []
+                ctrl.set_status_listener(lambda s, t: statuses.append((s, t)))
+                ctrl.cfg.cached_vless_links = [SAMPLE_XHTTP]
+
+                ctrl.set_game_vpn(True, targets_text="connect 203.0.113.25:27015")
+                self.assertTrue(ctrl.is_enabled)
+                self.assertTrue(ctrl.is_game_vpn_enabled)
+                self.assertEqual(ctrl.game_vpn_routes, ["203.0.113.25/32"])
+                ctrl.runtime.ensure_wintun.assert_called_once()
+                self.assertEqual(statuses[-1], ("on", "Работает · CS2 VPN (точечный: 1 IP)"))
+                self.assertEqual(load_config(cfg_path).game_vpn_targets, "connect 203.0.113.25:27015")
+
+                ctrl.set_game_vpn(False)
+                self.assertTrue(ctrl.is_enabled)
+                self.assertFalse(ctrl.is_game_vpn_enabled)
+                self.assertEqual(statuses[-1], ("on", "Работает · Zapret + Proxy (1 серв.)"))
+
+                ctrl.set_game_vpn(True, targets_text="")
+                self.assertEqual(statuses[-1], ("on", "Работает · CS2 / FACEIT VPN (TUN)"))
+                ctrl.disable()
+                self.assertFalse(ctrl.is_enabled)
+                self.assertFalse(ctrl.is_game_vpn_enabled)
 
 
 if __name__ == "__main__":
