@@ -7,12 +7,19 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from .config import AppConfig, load_config, normalize_domain_list, save_config
+from .config import (
+    AppConfig,
+    load_config,
+    normalize_domain_list,
+    parse_game_vpn_targets,
+    save_config,
+)
 from .constants import HTTP_PORT, LOG_PATH, PAC_PORT, SOCKS_PORT
 from .pac_server import PacServer, generate_pac_script
 from .runtime_manager import RuntimeManager
 from .subscription import build_xray_config, extract_server_ips, fetch_subscription
 from .win_system import (
+    is_admin,
     open_telegram_proxy,
     set_antigravity_proxy,
     set_autostart,
@@ -47,6 +54,8 @@ class ErgoController:
 
         self._lock = threading.RLock()
         self._enabled = False
+        self._game_vpn_enabled = False
+        self._game_vpn_routes: list[str] = []
         self._status_state = "off"  # "off" | "on" | "busy"
         self._status_text = "Выключено"
         self._on_status_change: Callable[[str, str], None] | None = None
@@ -66,6 +75,14 @@ class ErgoController:
     @property
     def is_enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def is_game_vpn_enabled(self) -> bool:
+        return self._game_vpn_enabled
+
+    @property
+    def game_vpn_routes(self) -> list[str]:
+        return list(self._game_vpn_routes)
 
     @property
     def status_state(self) -> str:
@@ -130,6 +147,13 @@ class ErgoController:
             return len(links)
 
     def _resolve_links_for_start(self, url_input: str | None = None) -> list[str]:
+        if (
+            url_input is None
+            and not self.cfg.subscription_url.strip()
+            and self.cfg.cached_vless_links
+        ):
+            return list(self.cfg.cached_vless_links)
+
         target = (url_input if url_input is not None else self.cfg.subscription_url).strip()
         if target != self.cfg.subscription_url:
             self.cfg.subscription_url = target
@@ -147,11 +171,23 @@ class ErgoController:
         save_config(self.cfg)
         return links
 
+    def _build_current_xray_config(
+        self, links: list[str], server_ips: list[str] | None = None
+    ) -> dict:
+        return build_xray_config(
+            links,
+            socks_port=SOCKS_PORT,
+            http_port=HTTP_PORT,
+            tun_enabled=self._game_vpn_enabled,
+            tun_routes=self._game_vpn_routes if self._game_vpn_routes else None,
+            server_ips=server_ips,
+        )
+
     def _reload_active_proxy(self) -> None:
         links = list(self.cfg.cached_vless_links)
         server_ips = extract_server_ips(links)
         if links:
-            xray_cfg = build_xray_config(links, socks_port=SOCKS_PORT, http_port=HTTP_PORT)
+            xray_cfg = self._build_current_xray_config(links, server_ips=server_ips)
             self.xray.start(self.runtime.xray_exe(), xray_cfg)
             self._update_pac_script(True, server_ips)
             set_windows_pac(self.pac_server.pac_url)
@@ -164,6 +200,8 @@ class ErgoController:
                 )
                 self.cfg.dirty_ag_proxy_set = True
         else:
+            self._game_vpn_enabled = False
+            self._game_vpn_routes = []
             self.xray.stop()
             self._update_pac_script(False, [])
             set_windows_pac(None)
@@ -184,6 +222,14 @@ class ErgoController:
         if not self._enabled:
             self._emit_status("off", "Выключено")
             return
+        if self._game_vpn_enabled and server_count > 0:
+            if self._game_vpn_routes:
+                self._emit_status(
+                    "on", f"Работает · CS2 VPN (точечный: {len(self._game_vpn_routes)} IP)"
+                )
+            else:
+                self._emit_status("on", "Работает · CS2 / FACEIT VPN (TUN)")
+            return
         if server_count > 0:
             self._emit_status("on", f"Работает · Zapret + Proxy ({server_count} серв.)")
         else:
@@ -203,7 +249,7 @@ class ErgoController:
                     self.pac_server.start()
 
                 if links:
-                    xray_cfg = build_xray_config(links, socks_port=SOCKS_PORT, http_port=HTTP_PORT)
+                    xray_cfg = self._build_current_xray_config(links, server_ips=server_ips)
                     self.xray.start(self.runtime.xray_exe(), xray_cfg)
                     self._update_pac_script(True, server_ips)
                     set_windows_pac(self.pac_server.pac_url)
@@ -235,6 +281,8 @@ class ErgoController:
                 raise
 
     def _cleanup_on_stop(self) -> None:
+        self._game_vpn_enabled = False
+        self._game_vpn_routes = []
         self.zapret.stop()
         self.xray.stop()
         self._update_pac_script(False, [])
@@ -306,6 +354,77 @@ class ErgoController:
                 self._update_pac_script(True, server_ips)
                 set_windows_pac(self.pac_server.pac_url)
             return cleaned
+
+    def set_game_vpn(
+        self,
+        enabled: bool,
+        targets_text: str | None = None,
+        subscription_text: str | None = None,
+    ) -> None:
+        """Enable or disable native Xray Wintun TUN for CS2 / FACEIT servers."""
+        with self._lock:
+            raw_targets = self.cfg.game_vpn_targets if targets_text is None else targets_text
+            routes = parse_game_vpn_targets(raw_targets) if enabled else []
+            if targets_text is not None:
+                self.cfg.game_vpn_targets = targets_text.strip()
+                save_config(self.cfg)
+
+            if not enabled:
+                self._game_vpn_enabled = False
+                self._game_vpn_routes = []
+                if self._enabled:
+                    self._emit_status("busy", "Отключение CS2 VPN...")
+                    self._reload_active_proxy()
+                logger.info("CS2 / FACEIT Game VPN disabled")
+                return
+
+            if not is_admin():
+                raise RuntimeError("Для CS2 / FACEIT VPN (TUN) требуются права администратора.")
+
+            links = (
+                list(self.cfg.cached_vless_links)
+                if self._enabled and self.cfg.cached_vless_links
+                else self._resolve_links_for_start(subscription_text)
+            )
+            if not links:
+                raise ValueError("Сначала добавьте подписку VLESS, чтобы включить VPN для CS2.")
+
+            self._emit_status("busy", "Подготовка Wintun (CS2 VPN)...")
+            self.runtime.ensure_wintun(
+                proxy_port=HTTP_PORT,
+                use_proxy_fallback=self._enabled,
+            )
+
+            self._game_vpn_enabled = True
+            self._game_vpn_routes = routes
+
+            if self._enabled:
+                server_ips = extract_server_ips(links)
+                try:
+                    xray_cfg = self._build_current_xray_config(links, server_ips=server_ips)
+                    self.xray.start(self.runtime.xray_exe(), xray_cfg)
+                    self._update_running_status_text(len(links))
+                except Exception as exc:
+                    logger.exception("Failed to start Xray Game TUN")
+                    self._game_vpn_enabled = False
+                    self._game_vpn_routes = []
+                    try:
+                        self.xray.start(
+                            self.runtime.xray_exe(),
+                            self._build_current_xray_config(links, server_ips=server_ips),
+                        )
+                        self._update_running_status_text(len(links))
+                    except Exception:
+                        self._cleanup_on_stop()
+                        self._emit_status("busy", f"Ошибка CS2 VPN: {exc}")
+                    raise
+            else:
+                self.enable(subscription_text=subscription_text)
+
+            logger.info(
+                "CS2 / FACEIT Game VPN enabled (routes=%s)",
+                self._game_vpn_routes or ["0.0.0.0/0"],
+            )
 
     def connect_telegram(self) -> None:
         open_telegram_proxy(SOCKS_PORT)

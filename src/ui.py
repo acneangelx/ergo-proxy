@@ -385,7 +385,7 @@ class ErgoProxyApp(ctk.CTk):
         self._update_dialog: UpdateDialog | None = None
 
         self.title(APP_NAME)
-        self.geometry("440x485")
+        self.geometry("440x615")
         self.resizable(False, False)
         self.configure(fg_color=BG_ROOT)
 
@@ -410,6 +410,8 @@ class ErgoProxyApp(ctk.CTk):
                 if self._pending_update
                 else "Проверить обновления"
             ),
+            on_toggle_game_vpn=lambda: self.after(0, self._on_game_vpn_toggle),
+            is_game_vpn_enabled_fn=lambda: self.controller.is_game_vpn_enabled,
         )
 
         self._build_ui()
@@ -549,6 +551,69 @@ class ErgoProxyApp(ctk.CTk):
         self.sub_info_lbl.pack(anchor="w", padx=14, pady=(0, 10))
         self._refresh_sub_caption()
 
+        # CS2 / FACEIT Game VPN Card
+        game_card = ctk.CTkFrame(
+            container,
+            fg_color=BG_CARD,
+            border_color=BORDER_CARD,
+            border_width=1,
+            corner_radius=12,
+        )
+        game_card.pack(fill="x", pady=(0, 12))
+
+        self.game_vpn_btn = ctk.CTkButton(
+            game_card,
+            text="🎮  VPN ДЛЯ CS2 / FACEIT (ВЫКЛ)",
+            height=36,
+            corner_radius=8,
+            fg_color=BTN_MUTED,
+            hover_color=BTN_MUTED_HOVER,
+            border_color=BORDER_CARD,
+            border_width=1,
+            text_color=TEXT_MAIN,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_game_vpn_toggle,
+        )
+        self.game_vpn_btn.pack(fill="x", padx=14, pady=(10, 6))
+
+        game_row = ctk.CTkFrame(game_card, fg_color="transparent")
+        game_row.pack(fill="x", padx=14, pady=(0, 6))
+
+        self.game_target_var = tk.StringVar(value=self.controller.cfg.game_vpn_targets)
+        self.game_target_entry = ctk.CTkEntry(
+            game_row,
+            textvariable=self.game_target_var,
+            placeholder_text="Опц.: connect IP:port с FACEIT (пусто = весь TUN)",
+            height=30,
+            fg_color=BG_ROOT,
+            border_color=BORDER_CARD,
+            text_color=TEXT_MAIN,
+            font=ctk.CTkFont(size=11),
+        )
+        self.game_target_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        _bind_layout_independent_shortcuts(self.game_target_entry._entry)
+
+        self.paste_game_btn = ctk.CTkButton(
+            game_row,
+            text="📋",
+            width=36,
+            height=30,
+            fg_color=BTN_MUTED,
+            hover_color=BTN_MUTED_HOVER,
+            font=ctk.CTkFont(size=13),
+            command=self._on_paste_game_target,
+        )
+        self.paste_game_btn.pack(side="right")
+
+        self.game_info_lbl = ctk.CTkLabel(
+            game_card,
+            text="",
+            font=ctk.CTkFont(size=10),
+            text_color=TEXT_SUB,
+        )
+        self.game_info_lbl.pack(anchor="w", padx=14, pady=(0, 8))
+        self._refresh_game_vpn_ui()
+
         # Strategy & Options Card
         opt_card = ctk.CTkFrame(
             container,
@@ -646,10 +711,46 @@ class ErgoProxyApp(ctk.CTk):
         # Footer
         ctk.CTkLabel(
             container,
-            text=f"SOCKS5 :{SOCKS_PORT} · HTTP :{HTTP_PORT} · без TUN · крестик сворачивает в трей",
+            text=f"SOCKS5 :{SOCKS_PORT} · HTTP :{HTTP_PORT} · PAC / CS2 TUN · крестик сворачивает в трей",
             font=ctk.CTkFont(size=10),
             text_color=TEXT_SUB,
         ).pack(side="bottom")
+
+    def _refresh_game_vpn_ui(self) -> None:
+        if self.controller.is_game_vpn_enabled:
+            self.game_vpn_btn.configure(
+                text="🎮  CS2 / FACEIT VPN АКТИВЕН (ВЫКЛ)",
+                fg_color=ACCENT,
+                hover_color=ACCENT_HOVER,
+                border_color=ACCENT,
+                text_color="#071318",
+            )
+            routes = self.controller.game_vpn_routes
+            if routes:
+                summary = ", ".join(routes[:2])
+                if len(routes) > 2:
+                    summary += f" (+{len(routes) - 2})"
+                self.game_info_lbl.configure(
+                    text=f"Точечный TUN: {summary} (FACEIT AC напрямую)",
+                    text_color=ACCENT,
+                )
+            else:
+                self.game_info_lbl.configure(
+                    text="Весь игровой трафик (UDP/TCP) идёт через TUN",
+                    text_color=ACCENT,
+                )
+        else:
+            self.game_vpn_btn.configure(
+                text="🎮  VPN ДЛЯ CS2 / FACEIT (ВЫКЛ)",
+                fg_color=BTN_MUTED,
+                hover_color=BTN_MUTED_HOVER,
+                border_color=BORDER_CARD,
+                text_color=TEXT_MAIN,
+            )
+            self.game_info_lbl.configure(
+                text="Пусто = весь игровой TUN · или вставьте connect IP:port с FACEIT",
+                text_color=TEXT_SUB,
+            )
 
     def _refresh_sub_caption(self) -> None:
         cnt = len(self.controller.cfg.cached_vless_links)
@@ -708,6 +809,7 @@ class ErgoProxyApp(ctk.CTk):
                 text_color="#071318",
                 state="normal",
             )
+        self._refresh_game_vpn_ui()
         self.tray.update_state(state, text)
 
     def _bootstrap(self) -> None:
@@ -793,7 +895,7 @@ class ErgoProxyApp(ctk.CTk):
         )
         if not self.update_banner.winfo_manager():
             self.update_banner.pack(fill="x", pady=(0, 10), before=self.toggle_btn)
-            self.geometry("440x525")
+            self.geometry("440x655")
 
         cur_state = "busy" if self._busy else ("on" if self.controller.is_enabled else "off")
         self.tray.update_state(cur_state, self.status_lbl.cget("text"))
@@ -871,6 +973,47 @@ class ErgoProxyApp(ctk.CTk):
                 self._busy = False
                 self.after(0, self._refresh_sub_caption)
                 self.after(0, lambda: self.toggle_btn.configure(state="normal"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_paste_game_target(self) -> None:
+        try:
+            clip = self.clipboard_get().strip()
+        except Exception:
+            clip = ""
+        if not clip:
+            return
+        self.game_target_var.set(clip)
+        self._refresh_game_vpn_ui()
+
+    def _on_game_vpn_toggle(self) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        self.toggle_btn.configure(state="disabled")
+        self.game_vpn_btn.configure(state="disabled")
+        want = not self.controller.is_game_vpn_enabled
+        targets_text = self.game_target_var.get().strip()
+        sub_text = self.sub_var.get().strip()
+
+        def _worker() -> None:
+            try:
+                self.controller.set_game_vpn(
+                    enabled=want,
+                    targets_text=targets_text,
+                    subscription_text=sub_text,
+                )
+            except Exception as exc:
+                self.after(0, lambda e=str(exc): messagebox.showerror(APP_NAME, e))
+            finally:
+                def _done() -> None:
+                    self._busy = False
+                    self.toggle_btn.configure(state="normal")
+                    self.game_vpn_btn.configure(state="normal")
+                    self._refresh_sub_caption()
+                    self._refresh_game_vpn_ui()
+
+                self.after(0, _done)
 
         threading.Thread(target=_worker, daemon=True).start()
 

@@ -189,3 +189,13 @@ ALWAYS_DIRECT_DOMAINS = (
 )
 
 RU_DIRECT_TLDS = (".ru", ".su", ".рф", ".xn--p1ai", ".by")
+
+# Optional native Xray Wintun TUN mode for CS2 / FACEIT game servers.
+TUN_NAME = "ErgoTUN"
+TUN_GATEWAY = "172.19.0.1/30"
+TUN_MTU = 1500
+TUN_DNS = ("1.1.1.1", "8.8.8.8")
+WINTUN_DOWNLOAD_URL = "https://www.wintun.net/builds/wintun-0.14.1.zip"
+WINTUN_ZIP_SHA256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+GAME_TUN_DIRECT_DOMAINS = (*ALWAYS_DIRECT_DOMAINS, "ac-client-ws.faceit.com")
+GAME_TUN_DIRECT_TLDS = ("ru", "su", "by", "xn--p1ai")
