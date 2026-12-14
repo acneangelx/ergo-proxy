@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "ErgoProxy"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 BUNDLE_VERSION = "1.0.0-z2.0.0-x26.10.31"
 MUTEX_NAME = "Local\\ErgoProxy_SingleInstance_Mutex"
 AUTOSTART_TASK_NAME = "ErgoProxy Autostart"
@@ -152,6 +152,22 @@ DEFAULT_PROXY_DOMAINS = (
     "play.google.com",
 )
 
+# Russian/CIS domains and TLDs routed directly by Xray even if an app sends them to HTTP/SOCKS proxy.
+XRAY_DIRECT_DOMAINS = (
+    "ru",
+    "su",
+    "by",
+    "xn--p1ai",
+    "vk.com",
+    "vk.me",
+    "yandex.com",
+    "ucoz.com",
+    "ucoz.net",
+    "ucoz.org",
+    "uid.me",
+    "unet.com",
+)
+
 # Local and private bypass entries for Antigravity HTTP_PROXY / HTTPS_PROXY.
 AG_NO_PROXY_ENTRIES = (
     "localhost",
@@ -167,6 +183,22 @@ AG_NO_PROXY_ENTRIES = (
     ".ru",
     ".su",
     ".by",
+    "vk.com",
+    ".vk.com",
+    "vk.me",
+    ".vk.me",
+    "yandex.com",
+    ".yandex.com",
+    "ucoz.com",
+    ".ucoz.com",
+    "ucoz.net",
+    ".ucoz.net",
+    "ucoz.org",
+    ".ucoz.org",
+    "uid.me",
+    ".uid.me",
+    "unet.com",
+    ".unet.com",
 )
 
 # Services handled directly via Zapret or Russian/local networks (never proxied in PAC).

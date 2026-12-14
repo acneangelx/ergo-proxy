@@ -105,6 +105,14 @@ class SubscriptionAndXrayTests(unittest.TestCase):
         for label, links in cases:
             with self.subTest(case=label):
                 cfg = build_xray_config(links, socks_port=18808, http_port=18809)
+                direct_domain_rules = [
+                    r.get("domain", [])
+                    for r in cfg["routing"]["rules"]
+                    if r.get("outboundTag") == "direct" and "domain" in r
+                ]
+                self.assertTrue(direct_domain_rules)
+                self.assertIn("domain:ucoz.com", direct_domain_rules[0])
+                self.assertIn("domain:ru", direct_domain_rules[0])
                 tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
                 try:
                     json.dump(cfg, tmp, indent=2)
@@ -282,6 +290,10 @@ class PacAndConfigTests(unittest.TestCase):
         self.assertIn("::1", parts)
         self.assertIn("192.168.0.0/16", parts)
         self.assertIn(".ru", parts)
+        self.assertIn("ucoz.com", parts)
+        self.assertIn(".ucoz.com", parts)
+        self.assertIn("uid.me", parts)
+        self.assertIn(".uid.me", parts)
         self.assertIn("198.51.100.10", parts)
         self.assertIn("198.51.100.11", parts)
         self.assertEqual(parts.count("localhost"), 1)

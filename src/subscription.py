@@ -10,7 +10,7 @@ import ssl
 import urllib.request
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .constants import HTTP_PORT, PRIVATE_CIDRS, SOCKS_PORT
+from .constants import HTTP_PORT, PRIVATE_CIDRS, SOCKS_PORT, XRAY_DIRECT_DOMAINS
 
 
 def _decode_base64_text(raw_text: str) -> str:
@@ -285,7 +285,12 @@ def build_xray_config(
                     "type": "field",
                     "ip": list(PRIVATE_CIDRS),
                     "outboundTag": "direct",
-                }
+                },
+                {
+                    "type": "field",
+                    "domain": [f"domain:{d}" for d in XRAY_DIRECT_DOMAINS],
+                    "outboundTag": "direct",
+                },
             ],
         },
     }
