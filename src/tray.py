@@ -1,0 +1,76 @@
+"""System tray icon controller using pystray."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+import pystray
+
+from .constants import APP_NAME
+from .icon_render import render_icon_image
+
+
+class TrayController:
+    """Manages Windows system tray icon and context menu."""
+
+    def __init__(
+        self,
+        on_open: Callable[[], None],
+        on_toggle: Callable[[], None],
+        on_exit: Callable[[], None],
+        is_enabled_fn: Callable[[], bool],
+        on_check_updates: Callable[[], None] | None = None,
+        update_label_fn: Callable[[], str] | None = None,
+    ) -> None:
+        self._on_open = on_open
+        self._on_toggle = on_toggle
+        self._on_exit = on_exit
+        self._is_enabled = is_enabled_fn
+        self._on_check_updates = on_check_updates
+        self._update_label_fn = update_label_fn
+
+        self._icons = {
+            "off": render_icon_image("off", size=64),
+            "on": render_icon_image("on", size=64),
+            "busy": render_icon_image("busy", size=64),
+        }
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Открыть ErgoProxy", lambda icon, item: self._on_open(), default=True),
+            pystray.MenuItem(
+                lambda item: "Выключить" if self._is_enabled() else "Включить",
+                lambda icon, item: self._on_toggle(),
+            ),
+            pystray.MenuItem(
+                lambda item: (
+                    self._update_label_fn() if self._update_label_fn else "Проверить обновления"
+                ),
+                lambda icon, item: self._on_check_updates() if self._on_check_updates else None,
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Выход", lambda icon, item: self._on_exit()),
+        )
+
+        self._icon = pystray.Icon(
+            APP_NAME,
+            self._icons["off"],
+            f"{APP_NAME} — Выключено",
+            menu,
+        )
+
+    def start(self) -> None:
+        self._icon.run_detached()
+
+    def update_state(self, state: str, status_text: str) -> None:
+        try:
+            self._icon.icon = self._icons.get(state, self._icons["off"])
+            self._icon.title = f"{APP_NAME} — {status_text}"[:120]
+            self._icon.update_menu()
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        try:
+            self._icon.stop()
+        except Exception:
+            pass

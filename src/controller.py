@@ -1,0 +1,311 @@
+"""Core orchestration controller for ErgoProxy (Zapret + Xray + PAC + Windows settings)."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from pathlib import Path
+from typing import Callable
+
+from .config import AppConfig, load_config, normalize_domain_list, save_config
+from .constants import HTTP_PORT, LOG_PATH, PAC_PORT, SOCKS_PORT
+from .pac_server import PacServer, generate_pac_script
+from .runtime_manager import RuntimeManager
+from .subscription import build_xray_config, extract_server_ips, fetch_subscription
+from .win_system import (
+    open_telegram_proxy,
+    set_antigravity_proxy,
+    set_autostart,
+    set_windows_pac,
+)
+from .xray_runner import XrayRunner
+from .zapret_runner import ZapretRunner
+
+logger = logging.getLogger("ErgoProxy")
+
+
+def setup_logging(log_path: Path = LOG_PATH) -> None:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+        ],
+    )
+
+
+class ErgoController:
+    """Coordinates Zapret, Xray, PAC server, and Windows integration."""
+
+    def __init__(self, on_show_window: Callable[[], None] | None = None) -> None:
+        self.cfg: AppConfig = load_config()
+        self.runtime = RuntimeManager()
+        self.zapret = ZapretRunner()
+        self.xray = XrayRunner()
+        self.pac_server = PacServer(port=PAC_PORT, on_show=on_show_window)
+
+        self._lock = threading.RLock()
+        self._enabled = False
+        self._status_state = "off"  # "off" | "on" | "busy"
+        self._status_text = "Выключено"
+        self._on_status_change: Callable[[str, str], None] | None = None
+
+    def set_status_listener(self, cb: Callable[[str, str], None]) -> None:
+        self._on_status_change = cb
+
+    def _emit_status(self, state: str, text: str) -> None:
+        self._status_state = state
+        self._status_text = text
+        if self._on_status_change is not None:
+            try:
+                self._on_status_change(state, text)
+            except Exception:
+                pass
+
+    @property
+    def is_enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def status_state(self) -> str:
+        return self._status_state
+
+    @property
+    def status_text(self) -> str:
+        return self._status_text
+
+    def initialize(self) -> list[str]:
+        """Extract runtime if needed, recover from dirty exit, and start passive PAC/IPC server."""
+        if self.cfg.dirty_proxy_set:
+            try:
+                set_windows_pac(None)
+            except Exception as exc:
+                logger.warning("Crash recovery PAC cleanup failed: %s", exc)
+            self.cfg.dirty_proxy_set = False
+            save_config(self.cfg)
+
+        if self.cfg.dirty_ag_proxy_set:
+            try:
+                set_antigravity_proxy(False)
+            except Exception as exc:
+                logger.warning("Crash recovery AG_LS_PROXY cleanup failed: %s", exc)
+            self.cfg.dirty_ag_proxy_set = False
+            save_config(self.cfg)
+
+        self.runtime.ensure_runtime()
+        if not self.pac_server.is_running():
+            self.pac_server.set_script(generate_pac_script(proxy_enabled=False))
+            self.pac_server.start()
+        return self.runtime.list_strategies()
+
+    def _update_pac_script(self, proxy_active: bool, server_ips: list[str]) -> None:
+        script = generate_pac_script(
+            custom_domains=self.cfg.custom_domains,
+            server_ips=server_ips,
+            http_port=HTTP_PORT,
+            socks_port=SOCKS_PORT,
+            proxy_enabled=proxy_active,
+        )
+        self.pac_server.set_script(script)
+
+    def refresh_subscription(self, url_input: str | None = None) -> int:
+        """Fetch latest links from subscription_url (or pasted vless://) and update cache."""
+        with self._lock:
+            target = (url_input if url_input is not None else self.cfg.subscription_url).strip()
+            self.cfg.subscription_url = target
+            if not target:
+                self.cfg.cached_vless_links = []
+                save_config(self.cfg)
+                if self._enabled:
+                    self._reload_active_proxy()
+                return 0
+
+            links = fetch_subscription(target)
+            self.cfg.cached_vless_links = links
+            save_config(self.cfg)
+
+            if self._enabled:
+                self._reload_active_proxy()
+            return len(links)
+
+    def _resolve_links_for_start(self, url_input: str | None = None) -> list[str]:
+        target = (url_input if url_input is not None else self.cfg.subscription_url).strip()
+        if target != self.cfg.subscription_url:
+            self.cfg.subscription_url = target
+            self.cfg.cached_vless_links = []
+            save_config(self.cfg)
+
+        if not target:
+            return []
+
+        if self.cfg.cached_vless_links:
+            return list(self.cfg.cached_vless_links)
+
+        links = fetch_subscription(target)
+        self.cfg.cached_vless_links = links
+        save_config(self.cfg)
+        return links
+
+    def _reload_active_proxy(self) -> None:
+        links = list(self.cfg.cached_vless_links)
+        server_ips = extract_server_ips(links)
+        if links:
+            xray_cfg = build_xray_config(links, socks_port=SOCKS_PORT, http_port=HTTP_PORT)
+            self.xray.start(self.runtime.xray_exe(), xray_cfg)
+            self._update_pac_script(True, server_ips)
+            set_windows_pac(self.pac_server.pac_url)
+            self.cfg.dirty_proxy_set = True
+            if self.cfg.proxy_antigravity:
+                set_antigravity_proxy(
+                    True,
+                    f"http://127.0.0.1:{HTTP_PORT}",
+                    extra_no_proxy=server_ips,
+                )
+                self.cfg.dirty_ag_proxy_set = True
+        else:
+            self.xray.stop()
+            self._update_pac_script(False, [])
+            set_windows_pac(None)
+            self.cfg.dirty_proxy_set = False
+            if self.cfg.dirty_ag_proxy_set:
+                set_antigravity_proxy(False)
+                self.cfg.dirty_ag_proxy_set = False
+        save_config(self.cfg)
+
+        # Restart Zapret so ipset-exclude-user.txt picks up any new server IPs
+        if self.zapret.is_running():
+            bat_path = self.runtime.strategy_bat_path(self.cfg.zapret_strategy)
+            self.zapret.start(bat_path, self.runtime.zapret_dir(), exclude_ips=server_ips)
+
+        self._update_running_status_text(len(links))
+
+    def _update_running_status_text(self, server_count: int) -> None:
+        if not self._enabled:
+            self._emit_status("off", "Выключено")
+            return
+        if server_count > 0:
+            self._emit_status("on", f"Работает · Zapret + Proxy ({server_count} серв.)")
+        else:
+            self._emit_status("on", "Работает · Только Zapret (нет подписки)")
+
+    def enable(self, subscription_text: str | None = None, strategy_name: str | None = None) -> None:
+        with self._lock:
+            self._emit_status("busy", "Запуск...")
+            try:
+                self.runtime.ensure_runtime()
+                if strategy_name:
+                    self.cfg.zapret_strategy = strategy_name
+                links = self._resolve_links_for_start(subscription_text)
+                server_ips = extract_server_ips(links)
+
+                if not self.pac_server.is_running():
+                    self.pac_server.start()
+
+                if links:
+                    xray_cfg = build_xray_config(links, socks_port=SOCKS_PORT, http_port=HTTP_PORT)
+                    self.xray.start(self.runtime.xray_exe(), xray_cfg)
+                    self._update_pac_script(True, server_ips)
+                    set_windows_pac(self.pac_server.pac_url)
+                    self.cfg.dirty_proxy_set = True
+                    if self.cfg.proxy_antigravity:
+                        set_antigravity_proxy(
+                            True,
+                            f"http://127.0.0.1:{HTTP_PORT}",
+                            extra_no_proxy=server_ips,
+                        )
+                        self.cfg.dirty_ag_proxy_set = True
+                else:
+                    self.xray.stop()
+                    self._update_pac_script(False, [])
+                    set_windows_pac(None)
+                    self.cfg.dirty_proxy_set = False
+
+                bat_path = self.runtime.strategy_bat_path(self.cfg.zapret_strategy)
+                self.zapret.start(bat_path, self.runtime.zapret_dir(), exclude_ips=server_ips)
+                save_config(self.cfg)
+
+                self._enabled = True
+                self._update_running_status_text(len(links))
+                logger.info("ErgoProxy enabled (strategy=%s, servers=%d)", self.cfg.zapret_strategy, len(links))
+            except Exception as exc:
+                logger.exception("Enable failed")
+                self._cleanup_on_stop()
+                self._emit_status("busy", f"Ошибка: {exc}")
+                raise
+
+    def _cleanup_on_stop(self) -> None:
+        self.zapret.stop()
+        self.xray.stop()
+        self._update_pac_script(False, [])
+        try:
+            set_windows_pac(None)
+        except Exception as exc:
+            logger.warning("Failed to clear Windows PAC: %s", exc)
+        if self.cfg.dirty_ag_proxy_set or self.cfg.proxy_antigravity:
+            try:
+                set_antigravity_proxy(False)
+            except Exception as exc:
+                logger.warning("Failed to clear Antigravity proxy env: %s", exc)
+        self.cfg.dirty_proxy_set = False
+        self.cfg.dirty_ag_proxy_set = False
+        save_config(self.cfg)
+        self._enabled = False
+
+    def disable(self) -> None:
+        with self._lock:
+            self._cleanup_on_stop()
+            self._emit_status("off", "Выключено")
+            logger.info("ErgoProxy disabled")
+
+    def shutdown(self) -> None:
+        """Full cleanup before exiting the process."""
+        with self._lock:
+            self._cleanup_on_stop()
+            self.pac_server.stop()
+            logger.info("ErgoProxy shutdown complete")
+
+    def set_strategy(self, strategy_name: str) -> None:
+        with self._lock:
+            self.cfg.zapret_strategy = strategy_name
+            save_config(self.cfg)
+            if self._enabled:
+                server_ips = extract_server_ips(self.cfg.cached_vless_links)
+                bat_path = self.runtime.strategy_bat_path(strategy_name)
+                self.zapret.start(bat_path, self.runtime.zapret_dir(), exclude_ips=server_ips)
+
+    def set_proxy_antigravity(self, enabled: bool) -> None:
+        with self._lock:
+            self.cfg.proxy_antigravity = enabled
+            if self._enabled and self.cfg.cached_vless_links:
+                server_ips = extract_server_ips(self.cfg.cached_vless_links)
+                set_antigravity_proxy(
+                    enabled,
+                    f"http://127.0.0.1:{HTTP_PORT}",
+                    extra_no_proxy=server_ips,
+                )
+                self.cfg.dirty_ag_proxy_set = enabled
+            elif not enabled and self.cfg.dirty_ag_proxy_set:
+                set_antigravity_proxy(False)
+                self.cfg.dirty_ag_proxy_set = False
+            save_config(self.cfg)
+
+    def set_autostart(self, enabled: bool) -> None:
+        with self._lock:
+            set_autostart(enabled)
+            self.cfg.autostart = enabled
+            save_config(self.cfg)
+
+    def set_custom_domains(self, raw_domains: list[str]) -> list[str]:
+        with self._lock:
+            cleaned = normalize_domain_list(raw_domains)
+            self.cfg.custom_domains = cleaned
+            save_config(self.cfg)
+            if self._enabled and self.cfg.cached_vless_links:
+                server_ips = extract_server_ips(self.cfg.cached_vless_links)
+                self._update_pac_script(True, server_ips)
+                set_windows_pac(self.pac_server.pac_url)
+            return cleaned
+
+    def connect_telegram(self) -> None:
+        open_telegram_proxy(SOCKS_PORT)

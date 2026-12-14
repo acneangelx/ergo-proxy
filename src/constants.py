@@ -1,0 +1,191 @@
+"""Application constants, paths, and domain lists for ErgoProxy."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+APP_NAME = "ErgoProxy"
+APP_VERSION = "1.1.0"
+BUNDLE_VERSION = "1.0.0-z2.0.0-x26.10.31"
+MUTEX_NAME = "Local\\ErgoProxy_SingleInstance_Mutex"
+AUTOSTART_TASK_NAME = "ErgoProxy Autostart"
+GITHUB_REPO = "acneangelx/ergo-proxy"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+SOCKS_PORT = 17808
+HTTP_PORT = 17809
+PAC_PORT = 17810
+
+APPDATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+LOCALAPPDATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
+
+CONFIG_PATH = APPDATA_DIR / "config.json"
+XRAY_CONFIG_PATH = APPDATA_DIR / "xray_config.json"
+LOG_PATH = APPDATA_DIR / "ergoproxy.log"
+RUNTIME_DIR = LOCALAPPDATA_DIR / "runtime"
+UPDATES_DIR = LOCALAPPDATA_DIR / "updates"
+
+PRIVATE_CIDRS = (
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "26.0.0.0/8",
+)
+
+# Geo-restricted services and their CDN/API domains routed through Xray proxy.
+DEFAULT_PROXY_DOMAINS = (
+    # AI platforms & IDEs
+    "claude.ai",
+    "claude.com",
+    "claudeusercontent.com",
+    "clau.de",
+    "claude.app",
+    "claude.dev",
+    "claudemcpcontent.com",
+    "anthropic.com",
+    "gemini.google.com",
+    "aistudio.google.com",
+    "ai.google.dev",
+    "deepmind.google",
+    "jules.google.com",
+    "googleapis.com",
+    "antigravity.google",
+    "openai.com",
+    "openai.org",
+    "chatgpt.com",
+    "chat.com",
+    "sora.com",
+    "oaistatic.com",
+    "oaistatsig.com",
+    "oaiusercontent.com",
+    "chatgpt.livekit.cloud",
+    "host.livekit.cloud",
+    "turn.livekit.cloud",
+    "openaiapi-site.azureedge.net",
+    "openaiassets.blob.core.windows.net",
+    "cursor.sh",
+    "cursor.com",
+    "perplexity.ai",
+    "perplexity.com",
+    "pplx.ai",
+    "pplx-res.cloudinary.com",
+    "grok.com",
+    "x.ai",
+    "githubcopilot.com",
+    "copilot.microsoft.com",
+    "notebooklm.google.com",
+    "labs.google",
+    # Instagram / Meta
+    "instagram.com",
+    "cdninstagram.com",
+    "igcdn.com",
+    "ig.me",
+    "fbcdn.net",
+    "fbsbx.com",
+    "facebook.com",
+    "threads.net",
+    "threads.com",
+    "meta.com",
+    # Spotify
+    "spotify.com",
+    "scdn.co",
+    "pscdn.co",
+    "spoti.fi",
+    "spotify.link",
+    "spotifycdn.com",
+    "spotifycdn.net",
+    "audio-ak-spotify-com.akamaized.net",
+    "audio4-ak-spotify-com.akamaized.net",
+    "heads-ak-spotify-com.akamaized.net",
+    "heads4-ak-spotify-com.akamaized.net",
+    "spotify.map.fastly.net",
+    "spotify.map.fastlylb.net",
+    "spotify.com.edgesuite.net",
+    # SoundCloud & DataDome anti-bot CDN
+    "soundcloud.com",
+    "soundcloud.cloud",
+    "sndcdn.com",
+    "datadome.co",
+    "captcha-delivery.com",
+    # TikTok
+    "tiktok.com",
+    "tiktokcdn.com",
+    "tiktokcdn-eu.com",
+    "tiktokcdn-us.com",
+    "tiktokeu-cdn.com",
+    "tiktokrow-cdn.com",
+    "ttwstatic.com",
+    "muscdn.com",
+    "tiktokv.com",
+    "tiktokv.eu",
+    "tiktokv.us",
+    "tiktokw.eu",
+    "tiktokw.us",
+    "ttlivecdn.com",
+    "musical.ly",
+    "byteoversea.com",
+    "ibyteimg.com",
+    "ibytedtos.com",
+    # X (Twitter)
+    "x.com",
+    "twitter.com",
+    "twimg.com",
+    "twttr.com",
+    "twttr.net",
+    "pscp.tv",
+    "periscope.tv",
+    "cms-twdigitalassets.com",
+    "t.co",
+    # Telegram Web
+    "telegram.org",
+    "t.me",
+    "telegra.ph",
+    "tdesktop.com",
+    # Google OAuth & Antigravity web sign-in assets
+    "accounts.google.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "gvt1.com",
+    "gvt2.com",
+    "play.google.com",
+)
+
+# Local and private bypass entries for Antigravity HTTP_PROXY / HTTPS_PROXY.
+AG_NO_PROXY_ENTRIES = (
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "26.0.0.0/8",
+    ".local",
+    ".ru",
+    ".su",
+    ".by",
+)
+
+# Services handled directly via Zapret or Russian/local networks (never proxied in PAC).
+ALWAYS_DIRECT_DOMAINS = (
+    "youtube.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "youtu.be",
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discord.media",
+    "discord.co",
+    "vk.com",
+    "vk.me",
+    "vkvideo.ru",
+    "ya.ru",
+    "yandex.ru",
+    "yandex.net",
+)
+
+RU_DIRECT_TLDS = (".ru", ".su", ".рф", ".xn--p1ai", ".by")

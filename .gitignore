@@ -1,0 +1,25 @@
+# Build & runtime artifacts
+build/
+dist/
+*.spec
+*.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*$py.class
+.venv/
+venv/
+env/
+
+# Local logs & user configs
+*.log
+config.json
+xray_config.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
