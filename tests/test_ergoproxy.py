@@ -11,18 +11,40 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.config import AppConfig, load_config, normalize_domain, normalize_domain_list, save_config  # noqa: E402
+from src import controller as ctrl_mod  # noqa: E402
+from src.config import (  # noqa: E402
+    AppConfig,
+    load_config,
+    normalize_domain,
+    normalize_domain_list,
+    parse_game_vpn_targets,
+    save_config,
+)
+from src.constants import DEFAULT_PROXY_DOMAINS, PRIVATE_CIDRS, RUNTIME_DIR  # noqa: E402
 from src.pac_server import PacServer, generate_pac_script  # noqa: E402
 from src.runtime_manager import RuntimeManager  # noqa: E402
+from src.strategy_tester import (  # noqa: E402
+    INTERNET_SANITY_URL,
+    TargetProbeResult,
+    TestTarget,
+    benchmark_strategies,
+    load_test_targets,
+    probe_https_target,
+    rank_strategy_results,
+    select_fast_strategies,
+    summarize_strategy_result,
+)
 from src.subscription import (  # noqa: E402
     build_xray_config,
     extract_server_ips,
@@ -434,6 +456,318 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
         finally:
             ps1_path.unlink(missing_ok=True)
+
+
+class GameVpnTests(unittest.TestCase):
+    @staticmethod
+    def _find_xray_exe() -> Path | None:
+        for candidate in (XRAY_EXE, RUNTIME_DIR / "xray.exe"):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def test_pinterest_domains_in_default_proxy_domains(self) -> None:
+        for domain in ("pinterest.com", "pinimg.com", "pin.it"):
+            self.assertIn(domain, DEFAULT_PROXY_DOMAINS)
+
+    def test_parse_game_vpn_targets(self) -> None:
+        self.assertEqual(parse_game_vpn_targets(""), [])
+        self.assertEqual(parse_game_vpn_targets("   "), [])
+        self.assertEqual(
+            parse_game_vpn_targets("connect 198.51.100.12:27015"),
+            ["198.51.100.12/32"],
+        )
+        self.assertEqual(
+            parse_game_vpn_targets("connect 198.51.100.12:27015; password secret"),
+            ["198.51.100.12/32"],
+        )
+        self.assertEqual(
+            parse_game_vpn_targets("203.0.113.0/24, 192.0.2.50:27016, 203.0.113.0/24"),
+            ["203.0.113.0/24", "192.0.2.50/32"],
+        )
+        with self.assertRaises(ValueError):
+            parse_game_vpn_targets("not-an-ip-address")
+
+    def test_xray_tun_config_no_geo_excludes_vps_and_validates(self) -> None:
+        xray_bin = self._find_xray_exe()
+        for tun_routes, expect_tun_domain_rule in (
+            (None, True),
+            (["203.0.113.25/32"], False),
+        ):
+            cfg = build_xray_config(
+                [SAMPLE_XHTTP, SAMPLE_GRPC],
+                tun_enabled=True,
+                tun_routes=tun_routes,
+            )
+            serialized = json.dumps(cfg)
+            self.assertNotIn("geosite:", serialized)
+            self.assertNotIn("geoip:", serialized)
+
+            tun_inbounds = [ib for ib in cfg["inbounds"] if ib.get("protocol") == "tun"]
+            self.assertEqual(len(tun_inbounds), 1)
+            self.assertEqual(tun_inbounds[0]["settings"]["autoOutboundsInterface"], "auto")
+            self.assertEqual(
+                tun_inbounds[0]["settings"]["autoSystemRoutingTable"],
+                tun_routes or ["0.0.0.0/0"],
+            )
+
+            direct_ip_rule = cfg["routing"]["rules"][0]
+            self.assertEqual(direct_ip_rule["outboundTag"], "direct")
+            for cidr in PRIVATE_CIDRS:
+                self.assertIn(cidr, direct_ip_rule["ip"])
+            self.assertIn("198.51.100.10/32", direct_ip_rule["ip"])
+
+            has_tun_domain_rule = any(
+                r.get("inboundTag") == ["tun-in"] and r.get("outboundTag") == "direct"
+                for r in cfg["routing"]["rules"]
+            )
+            self.assertEqual(has_tun_domain_rule, expect_tun_domain_rule)
+
+            if xray_bin is not None:
+                res = subprocess.run(
+                    [str(xray_bin), "run", "-test", "-c", "stdin:"],
+                    input=serialized,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIn("Configuration OK.", res.stdout + res.stderr)
+
+    def test_ensure_wintun_copies_local_dll(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dll = root / "src" / "wintun.dll"
+            src_dll.parent.mkdir(parents=True)
+            src_dll.write_bytes(b"MZ" + b"\x00" * 150_000)
+
+            rm = RuntimeManager(runtime_dir=root / "runtime")
+            out = rm.ensure_wintun(extra_search_paths=[src_dll])
+            self.assertEqual(out, root / "runtime" / "wintun.dll")
+            self.assertTrue(out.is_file())
+            self.assertEqual(out.stat().st_size, 150_002)
+
+    def test_controller_set_game_vpn_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config.json"
+
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", lambda url: None),
+                patch.object(ctrl_mod, "set_antigravity_proxy", lambda *a, **kw: None),
+                patch.object(ctrl_mod, "extract_server_ips", lambda links: ["198.51.100.10"]),
+                patch.object(ctrl_mod, "is_admin", return_value=True),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.cfg.auto_select_strategy = False
+                ctrl.runtime = MagicMock()
+                ctrl.runtime.ensure_runtime.return_value = root
+                ctrl.runtime.xray_exe.return_value = root / "xray.exe"
+                ctrl.runtime.zapret_dir.return_value = root / "zapret"
+                ctrl.runtime.strategy_bat_path.return_value = root / "general (ALT11).bat"
+                ctrl.xray = MagicMock()
+                ctrl.xray.is_running.return_value = True
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.is_running.return_value = True
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.port = 17810
+                ctrl.pac_server.pac_url = "http://127.0.0.1:17810/proxy.pac?v=1"
+                ctrl.pac_server.is_running.return_value = True
+
+                statuses: list[tuple[str, str]] = []
+                ctrl.set_status_listener(lambda s, t: statuses.append((s, t)))
+                ctrl.cfg.cached_vless_links = [SAMPLE_XHTTP]
+
+                ctrl.set_game_vpn(True, targets_text="connect 203.0.113.25:27015")
+                self.assertTrue(ctrl.is_enabled)
+                self.assertTrue(ctrl.is_game_vpn_enabled)
+                self.assertEqual(ctrl.game_vpn_routes, ["203.0.113.25/32"])
+                self.assertEqual(statuses[-1], ("on", "Работает · CS2 VPN (точечный: 1 IP)"))
+
+                ctrl.set_game_vpn(False)
+                self.assertTrue(ctrl.is_enabled)
+                self.assertFalse(ctrl.is_game_vpn_enabled)
+                self.assertEqual(statuses[-1], ("on", "Работает · Zapret + Proxy (1 серв.)"))
+
+                ctrl.set_game_vpn(True, targets_text="")
+                self.assertEqual(statuses[-1], ("on", "Работает · CS2 / FACEIT VPN (TUN)"))
+                ctrl.disable()
+                self.assertFalse(ctrl.is_enabled)
+                self.assertFalse(ctrl.is_game_vpn_enabled)
+
+
+class StrategyTesterTests(unittest.TestCase):
+    def test_load_targets_parses_real_targets_txt_and_skips_ping(self) -> None:
+        zdir = ZAPRET_DIR if ZAPRET_DIR.is_dir() else RUNTIME_DIR / "zapret"
+        if not (zdir / "utils" / "targets.txt").is_file():
+            self.skipTest("Missing zapret targets.txt")
+
+        targets = load_test_targets(zdir)
+        self.assertGreaterEqual(len(targets), 10)
+        urls = [t.url for t in targets]
+        self.assertTrue(all(u.startswith(("https://", "http://")) for u in urls))
+        self.assertFalse(any("1.1.1.1" in u or "8.8.8.8" in u for u in urls))
+        cats = {t.category for t in targets}
+        self.assertIn("youtube", cats)
+        self.assertIn("discord", cats)
+
+    def test_select_fast_strategies_and_ranking(self) -> None:
+        all_s = ["general (ALT2)", "general (ALT11)", "general (ALT6)", "general (EXP)"]
+        fast = select_fast_strategies(all_s, limit=3)
+        self.assertEqual(fast[0], "general (ALT11)")
+        self.assertEqual(fast[1], "general (ALT6)")
+        self.assertEqual(len(fast), 3)
+
+        yt = TestTarget("YT", "https://www.youtube.com", "youtube", 3)
+        dc = TestTarget("DC", "https://discord.com", "discord", 3)
+        cf = TestTarget("CF", "https://www.cloudflare.com", "other", 1)
+
+        r_bad = summarize_strategy_result(
+            "ALT1",
+            [
+                TargetProbeResult(yt, False, "timeout", 2500.0),
+                TargetProbeResult(dc, False, "timeout", 2500.0),
+                TargetProbeResult(cf, True, "ok", 50.0),
+            ],
+        )
+        r_good_slow = summarize_strategy_result(
+            "ALT2",
+            [
+                TargetProbeResult(yt, True, "ok", 300.0),
+                TargetProbeResult(dc, True, "ok", 300.0),
+                TargetProbeResult(cf, True, "ok", 300.0),
+            ],
+        )
+        r_good_fast = summarize_strategy_result(
+            "ALT11",
+            [
+                TargetProbeResult(yt, True, "ok", 90.0),
+                TargetProbeResult(dc, True, "ok", 90.0),
+                TargetProbeResult(cf, True, "ok", 90.0),
+            ],
+        )
+        r_err = summarize_strategy_result("BROKEN", [], start_error="boom")
+
+        ranked = rank_strategy_results([r_bad, r_err, r_good_slow, r_good_fast])
+        self.assertEqual([r.strategy for r in ranked], ["ALT11", "ALT2", "ALT1", "BROKEN"])
+
+    def test_probe_https_target_handles_unreachable_port(self) -> None:
+        ok, status, _, _ = probe_https_target("http://127.0.0.1:9/", timeout=0.4)
+        self.assertFalse(ok)
+        self.assertIn(status, ("error", "timeout", "reset"))
+
+    def test_benchmark_strategies_cancel_and_stop_on_perfect(self) -> None:
+        yt = TestTarget("YT", "https://www.youtube.com", "youtube", 3)
+        dc = TestTarget("DC", "https://discord.com", "discord", 3)
+        active = {"name": ""}
+        started: list[str] = []
+        stopped = 0
+
+        def _start(name: str) -> None:
+            active["name"] = name
+            started.append(name)
+
+        def _stop() -> None:
+            nonlocal stopped
+            stopped += 1
+            active["name"] = ""
+
+        def _probe(url: str, timeout: float):
+            if active["name"] == "ALT10":
+                return (True, "ok", 100.0, "HTTP/1.1 200 OK")
+            return (False, "timeout", 2500.0, "timed out")
+
+        res = benchmark_strategies(
+            ["ALT11", "ALT10", "ALT6"],
+            _start,
+            _stop,
+            [yt, dc],
+            stop_on_perfect=True,
+            settle_seconds=0.0,
+            probe_fn=_probe,
+        )
+        self.assertEqual(started, ["ALT11", "ALT10"])
+        self.assertEqual(stopped, 2)
+        self.assertEqual(res[0].strategy, "ALT10")
+
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        res_cancelled = benchmark_strategies(
+            ["ALT11", "ALT10"],
+            _start,
+            _stop,
+            [yt, dc],
+            cancel_event=cancel_ev,
+            settle_seconds=0.0,
+            probe_fn=_probe,
+        )
+        self.assertEqual(res_cancelled, [])
+
+    def test_controller_auto_fallback_and_manual_benchmark_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config.json"
+            active_strat = {"name": ""}
+
+            def _fake_zapret_start(bat_path, zapret_dir, exclude_ips=None):
+                active_strat["name"] = Path(bat_path).stem
+
+            def _fake_zapret_stop():
+                active_strat["name"] = ""
+
+            def _fake_probe(url: str, timeout: float):
+                if url == INTERNET_SANITY_URL:
+                    return (True, "ok", 25.0, "HTTP/1.1 200 OK")
+                if active_strat["name"] == "general (ALT10)":
+                    return (True, "ok", 110.0, "HTTP/1.1 200 OK")
+                return (False, "timeout", 2500.0, "timed out")
+
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", lambda url: None),
+                patch.object(ctrl_mod, "set_antigravity_proxy", lambda *a, **kw: None),
+                patch.object(ctrl_mod, "is_admin", return_value=True),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl._health_probe_fn = _fake_probe
+                ctrl._health_check_delay = 0.01
+                ctrl.runtime = MagicMock()
+                ctrl.runtime.ensure_runtime.return_value = root
+                ctrl.runtime.zapret_dir.return_value = root / "zapret"
+                ctrl.runtime.list_strategies.return_value = [
+                    "general (ALT11)",
+                    "general (ALT10)",
+                    "general (ALT6)",
+                ]
+                ctrl.runtime.strategy_bat_path.side_effect = lambda name: root / f"{name}.bat"
+                ctrl.xray = MagicMock()
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.start.side_effect = _fake_zapret_start
+                ctrl.zapret.stop.side_effect = _fake_zapret_stop
+                ctrl.zapret.is_running.side_effect = lambda: bool(active_strat["name"])
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.is_running.return_value = True
+
+                ctrl.enable()
+                deadline = time.monotonic() + 3.0
+                while load_config(cfg_path).zapret_strategy != "general (ALT10)" and time.monotonic() < deadline:
+                    time.sleep(0.02)
+
+                self.assertEqual(ctrl.cfg.zapret_strategy, "general (ALT10)")
+                self.assertEqual(load_config(cfg_path).zapret_strategy, "general (ALT10)")
+                self.assertEqual(active_strat["name"], "general (ALT10)")
+
+                # Manual benchmark restores active strategy even on cancel
+                cancel_ev = threading.Event()
+                cancel_ev.set()
+                ctrl.run_strategy_benchmark(mode="fast", cancel_event=cancel_ev, probe_fn=_fake_probe)
+                self.assertEqual(active_strat["name"], "general (ALT10)")
+                ctrl.shutdown()
 
 
 if __name__ == "__main__":

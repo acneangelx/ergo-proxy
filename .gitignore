@@ -3,6 +3,8 @@ build/
 dist/
 *.spec
 *.bak
+wintun.dll
+xray.exe
 
 # Python
 __pycache__/
