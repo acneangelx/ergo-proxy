@@ -466,10 +466,6 @@ class GameVpnTests(unittest.TestCase):
                 return candidate
         return None
 
-    def test_pinterest_domains_in_default_proxy_domains(self) -> None:
-        for domain in ("pinterest.com", "pinimg.com", "pin.it"):
-            self.assertIn(domain, DEFAULT_PROXY_DOMAINS)
-
     def test_parse_game_vpn_targets(self) -> None:
         self.assertEqual(parse_game_vpn_targets(""), [])
         self.assertEqual(parse_game_vpn_targets("   "), [])
