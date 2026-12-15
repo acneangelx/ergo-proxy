@@ -17,7 +17,7 @@ WINTUN_SRC = Path(os.environ.get("ERGO_WINTUN_DLL", str(XRAY_SRC.parent / "wintu
 TARGET_DEPLOY = Path(os.environ.get("ERGO_DEPLOY_EXE", r"D:\Tools\ErgoProxy\ErgoProxy.exe"))
 
 BUILD_DIR = ROOT / "build"
-DIST_DIR = ROOT / "dist"
+DIST_DIR = Path(os.environ.get("ERGO_DIST_DIR", str(ROOT / "dist")))
 BUNDLE_ZIP = BUILD_DIR / "runtime_bundle.zip"
 ICON_PATH = ROOT / "assets" / "ergoproxy.ico"
 
