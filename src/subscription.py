@@ -10,7 +10,18 @@ import ssl
 import urllib.request
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .constants import HTTP_PORT, PRIVATE_CIDRS, SOCKS_PORT, XRAY_DIRECT_DOMAINS
+from .constants import (
+    GAME_TUN_DIRECT_DOMAINS,
+    GAME_TUN_DIRECT_TLDS,
+    HTTP_PORT,
+    PRIVATE_CIDRS,
+    SOCKS_PORT,
+    TUN_DNS,
+    TUN_GATEWAY,
+    TUN_MTU,
+    TUN_NAME,
+    XRAY_DIRECT_DOMAINS,
+)
 
 
 def _decode_base64_text(raw_text: str) -> str:
@@ -250,48 +261,100 @@ def build_xray_config(
     links: list[str],
     socks_port: int = SOCKS_PORT,
     http_port: int = HTTP_PORT,
+    tun_enabled: bool = False,
+    tun_routes: list[str] | None = None,
+    server_ips: list[str] | None = None,
 ) -> dict:
-    """Build complete Xray JSON config with local SOCKS5/HTTP inbounds and auto-failover."""
+    """Build complete Xray JSON config with local SOCKS5/HTTP inbounds and optional Wintun TUN."""
     if not links:
         raise ValueError("Список серверов пуст")
 
     node_outbounds = [parse_vless_uri(link, tag=f"node-{i}") for i, link in enumerate(links)]
 
+    inbounds: list[dict] = [
+        {
+            "listen": "127.0.0.1",
+            "port": socks_port,
+            "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": True},
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            "tag": "socks-in",
+        },
+        {
+            "listen": "127.0.0.1",
+            "port": http_port,
+            "protocol": "http",
+            "settings": {"allowTransparent": False},
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            "tag": "http-in",
+        },
+    ]
+
+    direct_cidrs: list[str] = list(PRIVATE_CIDRS)
+    seen_cidrs: set[str] = set(direct_cidrs)
+    if tun_enabled:
+        resolved_ips = list(server_ips) if server_ips is not None else extract_server_ips(links)
+        for ip in resolved_ips:
+            cidr = ip if "/" in ip else f"{ip}/32"
+            if cidr not in seen_cidrs:
+                seen_cidrs.add(cidr)
+                direct_cidrs.append(cidr)
+
+    rules: list[dict] = [
+        {
+            "type": "field",
+            "ip": direct_cidrs,
+            "outboundTag": "direct",
+        },
+        {
+            "type": "field",
+            "domain": [f"domain:{d}" for d in XRAY_DIRECT_DOMAINS],
+            "outboundTag": "direct",
+        },
+    ]
+
+    if tun_enabled:
+        routes = list(tun_routes) if tun_routes else ["0.0.0.0/0"]
+        tun_settings: dict = {
+            "name": TUN_NAME,
+            "desc": "Wintun",
+            "MTU": TUN_MTU,
+            "gateway": [TUN_GATEWAY],
+            "autoSystemRoutingTable": routes,
+            "autoOutboundsInterface": "auto",
+            "autoSystemDnsToGateway": False,
+        }
+        if routes == ["0.0.0.0/0"]:
+            tun_settings["DNS"] = list(TUN_DNS)
+            rules.append(
+                {
+                    "type": "field",
+                    "inboundTag": ["tun-in"],
+                    "domain": [
+                        *(f"domain:{d}" for d in GAME_TUN_DIRECT_DOMAINS),
+                        *(f"domain:{tld}" for tld in GAME_TUN_DIRECT_TLDS),
+                    ],
+                    "outboundTag": "direct",
+                }
+            )
+
+        inbounds.append(
+            {
+                "tag": "tun-in",
+                "port": 0,
+                "protocol": "tun",
+                "settings": tun_settings,
+                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            }
+        )
+
     cfg: dict = {
         "log": {"loglevel": "warning"},
-        "inbounds": [
-            {
-                "listen": "127.0.0.1",
-                "port": socks_port,
-                "protocol": "socks",
-                "settings": {"auth": "noauth", "udp": True},
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
-                "tag": "socks-in",
-            },
-            {
-                "listen": "127.0.0.1",
-                "port": http_port,
-                "protocol": "http",
-                "settings": {"allowTransparent": False},
-                "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
-                "tag": "http-in",
-            },
-        ],
+        "inbounds": inbounds,
         "outbounds": node_outbounds + [{"tag": "direct", "protocol": "freedom"}],
         "routing": {
             "domainStrategy": "AsIs",
-            "rules": [
-                {
-                    "type": "field",
-                    "ip": list(PRIVATE_CIDRS),
-                    "outboundTag": "direct",
-                },
-                {
-                    "type": "field",
-                    "domain": [f"domain:{d}" for d in XRAY_DIRECT_DOMAINS],
-                    "outboundTag": "direct",
-                },
-            ],
+            "rules": rules,
         },
     }
 

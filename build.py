@@ -13,10 +13,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 ZAPRET_SRC = Path(os.environ.get("ERGO_ZAPRET_DIR", r"D:\Tools\zapret-discord-youtube-2.0.0"))
 XRAY_SRC = Path(os.environ.get("ERGO_XRAY_EXE", r"D:\Happ\core\xray.exe"))
+WINTUN_SRC = Path(os.environ.get("ERGO_WINTUN_DLL", str(XRAY_SRC.parent / "wintun.dll")))
 TARGET_DEPLOY = Path(os.environ.get("ERGO_DEPLOY_EXE", r"D:\Tools\ErgoProxy\ErgoProxy.exe"))
 
 BUILD_DIR = ROOT / "build"
-DIST_DIR = ROOT / "dist"
+DIST_DIR = Path(os.environ.get("ERGO_DIST_DIR", str(ROOT / "dist")))
 BUNDLE_ZIP = BUILD_DIR / "runtime_bundle.zip"
 ICON_PATH = ROOT / "assets" / "ergoproxy.ico"
 
@@ -43,6 +44,9 @@ def create_runtime_bundle() -> Path:
     print(f"Creating {BUNDLE_ZIP} ...")
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.write(XRAY_SRC, arcname="xray.exe")
+        if WINTUN_SRC.is_file():
+            zf.write(WINTUN_SRC, arcname="wintun.dll")
+            print(f"Bundled wintun.dll from {WINTUN_SRC}")
 
         for item in ZAPRET_SRC.rglob("*"):
             if not item.is_file():
@@ -91,6 +95,16 @@ def build_exe() -> Path:
         str(ROOT),
         "--collect-all",
         "customtkinter",
+        "--exclude-module",
+        "numpy",
+        "--exclude-module",
+        "unittest",
+        "--exclude-module",
+        "pydoc",
+        "--exclude-module",
+        "doctest",
+        "--exclude-module",
+        "pdb",
         "--add-data",
         f"{BUNDLE_ZIP};.",
         "--add-data",

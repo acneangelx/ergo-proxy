@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -43,6 +45,53 @@ def normalize_domain_list(items: list[str] | tuple[str, ...]) -> list[str]:
     return result
 
 
+def parse_game_vpn_targets(raw: str) -> list[str]:
+    """Parse CS2/FACEIT connect commands, IPv4 addresses, or CIDRs into deduplicated CIDRs."""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+
+    cleaned = re.sub(r"(?im)^\s*connect\s+", "", text)
+    cleaned = re.split(r";\s*password\b", cleaned, maxsplit=1, flags=re.IGNORECASE)[0]
+
+    tokens = [tok.strip() for tok in re.split(r"[\s,;]+", cleaned) if tok.strip()]
+    cidrs: list[str] = []
+    seen: set[str] = set()
+
+    for tok in tokens:
+        if tok.lower() in ("connect", "password"):
+            continue
+        candidate = tok
+        if "/" not in candidate and ":" in candidate:
+            host_part, port_part = candidate.rsplit(":", 1)
+            if port_part.isdigit():
+                candidate = host_part
+        try:
+            if "/" in candidate:
+                net = ipaddress.ip_network(candidate, strict=False)
+                if net.version == 4:
+                    cidr = str(net)
+                    if cidr not in seen:
+                        seen.add(cidr)
+                        cidrs.append(cidr)
+            else:
+                addr = ipaddress.ip_address(candidate)
+                if addr.version == 4:
+                    cidr = f"{addr}/32"
+                    if cidr not in seen:
+                        seen.add(cidr)
+                        cidrs.append(cidr)
+        except ValueError:
+            continue
+
+    if not cidrs:
+        raise ValueError(
+            "Не найдено ни одного IPv4-адреса или подсети. "
+            "Пример: connect 198.51.100.12:27015 или оставьте поле пустым для полного TUN."
+        )
+    return cidrs
+
+
 @dataclass
 class AppConfig:
     """Persistent user configuration for ErgoProxy."""
@@ -50,9 +99,11 @@ class AppConfig:
     subscription_url: str = ""
     cached_vless_links: list[str] = field(default_factory=list)
     zapret_strategy: str = "general (ALT11)"
+    auto_select_strategy: bool = True
     autostart: bool = False
     proxy_antigravity: bool = False
     custom_domains: list[str] = field(default_factory=list)
+    game_vpn_targets: str = ""
     auto_connect_on_start: bool = True
     dirty_proxy_set: bool = False
     dirty_ag_proxy_set: bool = False
@@ -71,9 +122,11 @@ class AppConfig:
             ],
             zapret_strategy=str(data.get("zapret_strategy", "general (ALT11)")).strip()
             or "general (ALT11)",
+            auto_select_strategy=bool(data.get("auto_select_strategy", True)),
             autostart=bool(data.get("autostart", False)),
             proxy_antigravity=bool(data.get("proxy_antigravity", False)),
             custom_domains=normalize_domain_list(data.get("custom_domains", [])),
+            game_vpn_targets=str(data.get("game_vpn_targets", "") or "").strip(),
             auto_connect_on_start=bool(data.get("auto_connect_on_start", True)),
             dirty_proxy_set=bool(data.get("dirty_proxy_set", False)),
             dirty_ag_proxy_set=bool(data.get("dirty_ag_proxy_set", False)),
