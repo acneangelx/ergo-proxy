@@ -150,10 +150,6 @@ DEFAULT_PROXY_DOMAINS = (
     "gvt1.com",
     "gvt2.com",
     "play.google.com",
-    # Pinterest
-    "pinterest.com",
-    "pinimg.com",
-    "pin.it",
 )
 
 # Russian/CIS domains and TLDs routed directly by Xray even if an app sends them to HTTP/SOCKS proxy.
