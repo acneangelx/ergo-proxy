@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import atexit
 import sys
 from tkinter import messagebox
 
@@ -22,6 +21,13 @@ def main(argv: list[str] | None = None) -> int:
 
     setup_logging()
 
+    if getattr(sys, "frozen", False):
+        from pathlib import Path
+
+        from .updater import cleanup_after_update
+
+        cleanup_after_update([Path(sys.executable).resolve().parent])
+
     mutex = acquire_single_instance_mutex()
     if mutex is None:
         signal_existing_instance(PAC_PORT)
@@ -38,7 +44,6 @@ def main(argv: list[str] | None = None) -> int:
     app: ErgoProxyApp | None = None
     try:
         app = ErgoProxyApp(start_minimized=start_minimized, on_release_mutex=_release_once)
-        atexit.register(app.controller.shutdown)
         app.mainloop()
         return 0
     except Exception as exc:

@@ -69,6 +69,7 @@ class ErgoController:
         self._game_vpn_enabled = False
         self._game_vpn_routes: list[str] = []
         self._enable_gen = 0
+        self._shut_down = False
         self._benchmark_lock = threading.Lock()
         self._benchmarking = False
         self._health_probe_fn: ProbeFn = probe_https_target
@@ -436,8 +437,11 @@ class ErgoController:
             logger.info("ErgoProxy disabled")
 
     def shutdown(self) -> None:
-        """Full cleanup before exiting the process."""
+        """Full cleanup before exiting the process (idempotent)."""
         with self._lock:
+            if self._shut_down:
+                return
+            self._shut_down = True
             self._cleanup_on_stop()
             self.pac_server.stop()
             logger.info("ErgoProxy shutdown complete")

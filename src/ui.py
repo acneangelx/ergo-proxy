@@ -21,9 +21,13 @@ from .tray import TrayController
 from .updater import (
     ReleaseInfo,
     check_for_update,
+    collect_update_targets,
     download_update,
-    launch_update_installer,
+    install_update,
+    relaunch_executable,
+    same_path,
 )
+from .win_system import discover_install_locations
 
 logger = logging.getLogger("ErgoProxy")
 
@@ -1266,6 +1270,24 @@ class ErgoProxyApp(ctk.CTk):
             )
             return
 
+        current_exe = Path(sys.executable).resolve()
+        installs = discover_install_locations()
+        targets = collect_update_targets(current_exe, installs)
+        logger.info("Applying update %s to: %s", new_exe, [str(t) for t in targets])
+        try:
+            updated = install_update(new_exe, targets)
+        except Exception as exc:
+            logger.error("Update install failed: %s", exc)
+            messagebox.showerror(APP_NAME, f"Не удалось установить обновление:\n{exc}")
+            return
+
+        # Relaunch the installed copy (autostart/shortcut target) first, the current exe otherwise.
+        relaunch_exe = updated[0]
+        for cand in updated:
+            if any(same_path(cand, Path(i)) for i in installs):
+                relaunch_exe = cand
+                break
+
         self._closing = True
         try:
             self.controller.shutdown()
@@ -1275,9 +1297,14 @@ class ErgoProxyApp(ctk.CTk):
                 self._on_release_mutex()
 
         try:
-            launch_update_installer(new_exe)
+            relaunch_executable(relaunch_exe)
         except Exception as exc:
-            messagebox.showerror(APP_NAME, f"Не удалось запустить установку обновления:\n{exc}")
+            logger.error("Relaunch failed: %s", exc)
+            messagebox.showerror(
+                APP_NAME,
+                f"Обновление установлено, но перезапуск не удался:\n{exc}\n\n"
+                f"Запустите вручную: {relaunch_exe}",
+            )
         finally:
             try:
                 self.destroy()

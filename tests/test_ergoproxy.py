@@ -53,12 +53,16 @@ from src.subscription import (  # noqa: E402
 )
 from src.updater import (  # noqa: E402
     ReleaseInfo,
-    build_swap_script,
     check_for_update,
+    cleanup_after_update,
+    collect_update_targets,
     download_update,
+    install_update,
     is_newer_version,
     parse_sha256_text,
     parse_version,
+    same_path,
+    swap_executable,
 )
 from src.win_system import build_no_proxy_value  # noqa: E402
 from src.zapret_runner import parse_strategy_bat, sync_ipset_exclude  # noqa: E402
@@ -432,30 +436,72 @@ class UpdaterTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_swap_script_cyrillic_path_and_powershell_syntax(self) -> None:
-        new_exe = Path(r"C:\Users\Тест Пользователь\AppData\Local\ErgoProxy\updates\ErgoProxy_v1.2.0.exe")
-        target_exe = Path(r"C:\Users\Тест Пользователь\Рабочий стол\ErgoProxy.exe")
-        script = build_swap_script(new_exe, target_exe, wait_pid=12345)
-        self.assertIn("Рабочий стол", script)
+    def test_collect_update_targets_filters_and_dedupes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            updates = root / "updates"
+            updates.mkdir()
+            desk = root / "Рабочий стол"
+            desk.mkdir()
+            installed = desk / "ErgoProxy.exe"
+            installed.write_bytes(b"MZold")
+            current = root / "ErgoProxy.exe"
+            current.write_bytes(b"MZold")
+            staged = updates / "ErgoProxy.exe"
+            staged.write_bytes(b"MZnew")
+            other = root / "Other.exe"
+            other.write_bytes(b"MZ")
 
-        with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8-sig") as f:
-            f.write(script)
-            ps1_path = Path(f.name)
-        try:
-            ps_cmd = (
-                "$err = $null; $tok = $null; "
-                f"[void][System.Management.Automation.Language.Parser]::ParseFile('{ps1_path}', [ref]$tok, [ref]$err); "
-                "if ($err.Count -ne 0) { $err | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+            targets = collect_update_targets(
+                current,
+                [
+                    f'"{installed}"',
+                    str(installed),
+                    str(staged),
+                    str(other),
+                    str(root / "missing" / "ErgoProxy.exe"),
+                    "",
+                ],
+                updates_dir=updates,
             )
-            res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
-        finally:
-            ps1_path.unlink(missing_ok=True)
+            self.assertEqual(len(targets), 2)
+            self.assertTrue(same_path(targets[0], installed))
+            self.assertTrue(same_path(targets[1], current))
+
+            # Running from a staged download with no installs found -> nothing to update.
+            self.assertEqual(collect_update_targets(staged, [], updates_dir=updates), [])
+
+    def test_swap_install_and_cleanup_cyrillic_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            new_exe = root / "ErgoProxy_v9.9.9.exe"
+            new_exe.write_bytes(b"MZnew")
+            exe_dir = root / "Рабочий стол"
+            exe_dir.mkdir()
+            target = exe_dir / "ErgoProxy.exe"
+            target.write_bytes(b"MZold")
+
+            old = swap_executable(new_exe, target)
+            self.assertEqual(target.read_bytes(), b"MZnew")
+            self.assertEqual(old.read_bytes(), b"MZold")
+            self.assertTrue(new_exe.is_file())
+            self.assertFalse((exe_dir / "ErgoProxy.exe.new").exists())
+
+            with self.assertRaises(RuntimeError):
+                install_update(new_exe, [])
+            missing = root / "nope" / "ErgoProxy.exe"
+            with self.assertRaises(RuntimeError):
+                install_update(new_exe, [missing])
+
+            target.write_bytes(b"MZold2")
+            updated = install_update(new_exe, [target, missing])
+            self.assertEqual(updated, [target])
+            self.assertEqual(target.read_bytes(), b"MZnew")
+
+            cleanup_after_update([exe_dir], updates_dir=root)
+            self.assertEqual(list(exe_dir.glob("*.old")), [])
+            self.assertFalse(new_exe.exists())
+            self.assertTrue(target.is_file())
 
 
 class GameVpnTests(unittest.TestCase):

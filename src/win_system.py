@@ -207,6 +207,36 @@ def set_autostart(enabled: bool, task_name: str = AUTOSTART_TASK_NAME) -> None:
         raise RuntimeError(f"Не удалось изменить автозапуск: {err}")
 
 
+def discover_install_locations(task_name: str = AUTOSTART_TASK_NAME) -> list[str]:
+    """Return ErgoProxy.exe paths used by the autostart task and by Desktop/Start Menu/taskbar shortcuts."""
+    ps = (
+        "$ErrorActionPreference = 'SilentlyContinue'; "
+        f"$t = Get-ScheduledTask -TaskName '{task_name}'; "
+        "if ($t) { $t.Actions | ForEach-Object { $_.Execute } }; "
+        "$sh = New-Object -ComObject WScript.Shell; "
+        "$roots = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'), "
+        "[Environment]::GetFolderPath('StartMenu'), [Environment]::GetFolderPath('CommonStartMenu'), "
+        "(Join-Path $env:APPDATA 'Microsoft\\Internet Explorer\\Quick Launch')); "
+        "Get-ChildItem -Path $roots -Filter *.lnk -Recurse -Force | ForEach-Object { "
+        "$p = $sh.CreateShortcut($_.FullName).TargetPath; if ($p -like '*ErgoProxy.exe') { $p } }"
+    )
+    encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_CREATE_NO_WINDOW,
+            timeout=20,
+        )
+    except Exception as exc:
+        logger.warning("Install location discovery failed: %s", exc)
+        return []
+    return [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
+
+
 def is_autostart_enabled(task_name: str = AUTOSTART_TASK_NAME) -> bool:
     """Check if the scheduled task currently exists."""
     ps = f"if (Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"

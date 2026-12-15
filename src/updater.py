@@ -1,4 +1,4 @@
-"""GitHub Releases auto-updater and atomic self-replacement for ErgoProxy."""
+"""GitHub Releases auto-updater and in-process self-replacement for ErgoProxy."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -23,6 +25,7 @@ logger = logging.getLogger("ErgoProxy")
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 _DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+_CREATE_BREAKAWAY_FROM_JOB = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
 
 
 @dataclass(frozen=True)
@@ -237,61 +240,6 @@ def download_update(
         raise
 
 
-def _ps_single_quote(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def build_swap_script(new_exe: Path, target_exe: Path, wait_pid: int) -> str:
-    """Build Unicode-safe PowerShell script to atomically swap target_exe and relaunch."""
-    return "\n".join(
-        [
-            "$ErrorActionPreference = 'Stop'",
-            f"$waitPid = {int(wait_pid)}",
-            f"$newExe = {_ps_single_quote(str(new_exe))}",
-            f"$target = {_ps_single_quote(str(target_exe))}",
-            "$backup = $target + '.bak'",
-            "",
-            "try {",
-            "    Wait-Process -Id $waitPid -Timeout 10 -ErrorAction SilentlyContinue",
-            "} catch {}",
-            "Start-Sleep -Milliseconds 600",
-            "",
-            "$swapped = $false",
-            "for ($i = 0; $i -lt 25; $i++) {",
-            "    try {",
-            "        if (Test-Path -LiteralPath $backup) {",
-            "            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue",
-            "        }",
-            "        if (Test-Path -LiteralPath $target) {",
-            "            [System.IO.File]::Move($target, $backup)",
-            "        }",
-            "        try {",
-            "            [System.IO.File]::Copy($newExe, $target, $true)",
-            "            $swapped = $true",
-            "            break",
-            "        } catch {",
-            "            if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {",
-            "                try { [System.IO.File]::Move($backup, $target) } catch {}",
-            "            }",
-            "            throw",
-            "        }",
-            "    } catch {",
-            "        Start-Sleep -Milliseconds 500",
-            "    }",
-            "}",
-            "",
-            "if ($swapped) {",
-            "    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue",
-            "    Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue",
-            "    Start-Process -FilePath $target -WorkingDirectory (Split-Path -Parent $target)",
-            "}",
-            "",
-            "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
-            "",
-        ]
-    )
-
-
 def clean_pyinstaller_env() -> dict[str, str]:
     """Return process env without PyInstaller _MEI*/_PYI_* or proxy variables."""
     strip_exact = {
@@ -310,36 +258,109 @@ def clean_pyinstaller_env() -> dict[str, str]:
     }
 
 
-def launch_update_installer(
-    new_exe: Path,
-    target_exe: Path | None = None,
+def same_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+
+
+def collect_update_targets(
+    current_exe: Path | None,
+    extra_candidates: Iterable[str | Path] = (),
     updates_dir: Path = UPDATES_DIR,
-) -> Path:
-    """Spawn a detached hidden PowerShell updater that replaces the frozen exe and relaunches."""
-    if target_exe is None:
-        if not getattr(sys, "frozen", False):
-            raise RuntimeError("Автообновление работает только в собранном ErgoProxy.exe")
-        target_exe = Path(sys.executable).resolve()
+) -> list[Path]:
+    """Return unique existing ErgoProxy.exe paths to update: autostart/shortcut targets + current exe."""
+    targets: list[Path] = []
+    for raw in list(extra_candidates) + ([current_exe] if current_exe else []):
+        if not raw:
+            continue
+        path = Path(str(raw).strip().strip('"'))
+        if path.name.lower() != "ergoproxy.exe" or not path.is_file():
+            continue
+        try:
+            path.resolve().relative_to(updates_dir.resolve())
+            continue  # never treat staged downloads as installations
+        except ValueError:
+            pass
+        if any(same_path(path, t) for t in targets):
+            continue
+        targets.append(path)
+    return targets
 
-    updates_dir.mkdir(parents=True, exist_ok=True)
-    script_path = updates_dir / "apply_update.ps1"
-    script_text = build_swap_script(new_exe=new_exe, target_exe=target_exe, wait_pid=os.getpid())
-    # UTF-8 with BOM is required so Windows PowerShell 5.1 reads Cyrillic paths cleanly.
-    script_path.write_text(script_text, encoding="utf-8-sig")
 
-    subprocess.Popen(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            str(script_path),
-        ],
-        env=clean_pyinstaller_env(),
-        creationflags=_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW,
-        close_fds=True,
-    )
-    return script_path
+def swap_executable(new_exe: Path, target_exe: Path) -> Path:
+    """Replace target_exe with new_exe, even while target_exe is running.
+
+    Windows allows renaming (not overwriting) a running image, so the old exe is
+    moved aside to ``<name>.<pid>.old`` and the new one is moved into place.
+    Rolls back on failure. Returns the path of the moved-aside old exe.
+    """
+    target_exe = Path(target_exe)
+    old_path = target_exe.with_name(f"{target_exe.name}.{os.getpid()}.old")
+    tmp_path = target_exe.with_name(f"{target_exe.name}.new")
+    shutil.copy2(new_exe, tmp_path)
+    try:
+        if old_path.exists():
+            old_path.unlink()
+        os.replace(target_exe, old_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    try:
+        os.replace(tmp_path, target_exe)
+    except Exception:
+        try:
+            os.replace(old_path, target_exe)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return old_path
+
+
+def install_update(new_exe: Path, targets: list[Path]) -> list[Path]:
+    """Swap every target; return the successfully updated paths (raises if none)."""
+    if not targets:
+        raise RuntimeError("Не найден установленный ErgoProxy.exe для обновления")
+    updated: list[Path] = []
+    errors: list[str] = []
+    for target in targets:
+        try:
+            swap_executable(new_exe, target)
+            updated.append(target)
+            logger.info("Update installed: %s", target)
+        except Exception as exc:
+            errors.append(f"{target}: {exc}")
+            logger.error("Update failed for %s: %s", target, exc)
+    if not updated:
+        raise RuntimeError("Не удалось заменить ErgoProxy.exe:\n" + "\n".join(errors))
+    return updated
+
+
+def relaunch_executable(exe: Path, args: Iterable[str] = ()) -> None:
+    """Start exe fully detached, breaking away from the parent job object when allowed."""
+    base_flags = _DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP | _CREATE_NO_WINDOW
+    cmd = [str(exe), *args]
+    kwargs = dict(cwd=str(Path(exe).parent), env=clean_pyinstaller_env(), close_fds=True)
+    try:
+        subprocess.Popen(cmd, creationflags=base_flags | _CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+    except OSError:
+        subprocess.Popen(cmd, creationflags=base_flags, **kwargs)
+    logger.info("Relaunched: %s", exe)
+
+
+def cleanup_after_update(
+    exe_dirs: Iterable[Path] = (),
+    updates_dir: Path = UPDATES_DIR,
+) -> None:
+    """Remove moved-aside *.old executables and stale staged downloads (best effort)."""
+    patterns = [(Path(d), "ErgoProxy.exe.*.old") for d in exe_dirs]
+    patterns += [(Path(d), "ErgoProxy.exe.new") for d in exe_dirs]
+    patterns += [(updates_dir, "ErgoProxy_v*.exe"), (updates_dir, "apply_update.ps1")]
+    for folder, pattern in patterns:
+        try:
+            items = list(folder.glob(pattern))
+        except OSError:
+            continue
+        for item in items:
+            try:
+                item.unlink()
+            except OSError:
+                pass  # still locked by an exiting process; retried next launch
