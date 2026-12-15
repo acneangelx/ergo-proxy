@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 
 APP_NAME = "ErgoProxy"
-APP_VERSION = "1.1.1"
-BUNDLE_VERSION = "1.0.0-z2.0.0-x26.10.31"
+APP_VERSION = "1.2.0"
+BUNDLE_VERSION = "1.2.0-z2.0.0-x26.10.31-w0.14.1"
 MUTEX_NAME = "Local\\ErgoProxy_SingleInstance_Mutex"
 AUTOSTART_TASK_NAME = "ErgoProxy Autostart"
 GITHUB_REPO = "acneangelx/ergo-proxy"
