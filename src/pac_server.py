@@ -36,18 +36,22 @@ def generate_pac_script(
     if not proxy_enabled:
         return "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n"
 
-    proxy_ret = f"PROXY 127.0.0.1:{http_port}; SOCKS5 127.0.0.1:{socks_port}; DIRECT"
+    proxy_ret = f"PROXY 127.0.0.1:{http_port}; SOCKS5 127.0.0.1:{socks_port}"
     direct_js = _domain_table_js(ALWAYS_DIRECT_DOMAINS)
     custom_js = _domain_table_js(list(custom_domains))
     default_js = _domain_table_js(DEFAULT_PROXY_DOMAINS)
     server_ips_js = _domain_table_js(list(server_ips))
-    tlds_js = json.dumps(list(RU_DIRECT_TLDS), ensure_ascii=False, separators=(",", ":"))
+    tlds_set_js = json.dumps(
+        {tld.lstrip(".").lower(): 1 for tld in RU_DIRECT_TLDS if tld},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
     return f"""var ALWAYS_DIRECT = {direct_js};
 var CUSTOM_PROXY = {custom_js};
 var DEFAULT_PROXY = {default_js};
 var SERVER_IPS = {server_ips_js};
-var DIRECT_TLDS = {tlds_js};
+var DIRECT_TLDS_SET = {tlds_set_js};
 var PROXY_STR = {json.dumps(proxy_ret)};
 
 function matchesSet(host, table) {{
@@ -63,9 +67,12 @@ function matchesSet(host, table) {{
 
 function isLocalOrInfraIp(h) {{
   if (SERVER_IPS[h]) return true;
-  if (/^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|26\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(h)) return true;
-  if (h === "::1" || h.indexOf("fe80:") === 0 || h.indexOf("fc") === 0 || h.indexOf("fd") === 0) return true;
-  return false;
+  if (h.indexOf(":") !== -1) {{
+    return h === "::1" || h.indexOf("fe80:") === 0 || h.indexOf("fc") === 0 || h.indexOf("fd") === 0;
+  }}
+  var c = h.charCodeAt(0);
+  if (c < 48 || c > 57) return false;
+  return /^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|26\\.|172\\.(1[6-9]|2\\d|3[01])\\.)/.test(h);
 }}
 
 function FindProxyForURL(url, host) {{
@@ -83,11 +90,9 @@ function FindProxyForURL(url, host) {{
   if (matchesSet(h, CUSTOM_PROXY)) {{
     return PROXY_STR;
   }}
-  for (var i = 0; i < DIRECT_TLDS.length; i++) {{
-    var tld = DIRECT_TLDS[i];
-    if (h.length > tld.length && h.indexOf(tld, h.length - tld.length) !== -1) {{
-      return "DIRECT";
-    }}
+  var dot = h.lastIndexOf(".");
+  if (dot !== -1 && DIRECT_TLDS_SET[h.substring(dot + 1)]) {{
+    return "DIRECT";
   }}
   if (matchesSet(h, DEFAULT_PROXY)) {{
     return PROXY_STR;

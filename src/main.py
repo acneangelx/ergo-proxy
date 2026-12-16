@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 import sys
-from tkinter import messagebox
 
 from .constants import APP_NAME, PAC_PORT
 from .controller import setup_logging
+from .theme import set_app_user_model_id
 from .ui import ErgoProxyApp
 from .win_system import (
     acquire_single_instance_mutex,
     release_mutex,
+    show_error_dialog,
     signal_existing_instance,
 )
 
@@ -19,6 +21,7 @@ def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     start_minimized = "--minimized" in args
 
+    set_app_user_model_id("ErgoProxy.App")
     setup_logging()
 
     if getattr(sys, "frozen", False):
@@ -44,13 +47,11 @@ def main(argv: list[str] | None = None) -> int:
     app: ErgoProxyApp | None = None
     try:
         app = ErgoProxyApp(start_minimized=start_minimized, on_release_mutex=_release_once)
-        app.mainloop()
+        atexit.register(app.controller.shutdown)
+        app.run()
         return 0
     except Exception as exc:
-        try:
-            messagebox.showerror(APP_NAME, f"Критическая ошибка запуска:\n{exc}")
-        except Exception:
-            pass
+        show_error_dialog(APP_NAME, f"Критическая ошибка запуска:\n{exc}")
         return 1
     finally:
         if app is not None:

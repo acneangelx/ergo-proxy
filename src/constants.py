@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "ErgoProxy"
-APP_VERSION = "1.2.1"
+APP_VERSION = "2.0.0"
 BUNDLE_VERSION = "1.2.0-z2.0.0-x26.10.31-w0.14.1"
 MUTEX_NAME = "Local\\ErgoProxy_SingleInstance_Mutex"
 AUTOSTART_TASK_NAME = "ErgoProxy Autostart"
@@ -17,6 +17,15 @@ SOCKS_PORT = 17808
 HTTP_PORT = 17809
 PAC_PORT = 17810
 
+WATCHDOG_INTERVAL_SEC = 6.0
+WATCHDOG_MAX_RESTARTS = 3
+WATCHDOG_WINDOW_SEC = 120.0
+SUB_AUTO_REFRESH_SEC = 6 * 3600
+SUB_INITIAL_SYNC_DELAY_SEC = 20.0
+SUB_IDLE_BPS_THRESHOLD = 16 * 1024
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUP_COUNT = 2
+
 APPDATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 LOCALAPPDATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
 
@@ -25,6 +34,7 @@ XRAY_CONFIG_PATH = APPDATA_DIR / "xray_config.json"
 LOG_PATH = APPDATA_DIR / "ergoproxy.log"
 RUNTIME_DIR = LOCALAPPDATA_DIR / "runtime"
 UPDATES_DIR = LOCALAPPDATA_DIR / "updates"
+WEBVIEW_DATA_DIR = LOCALAPPDATA_DIR / "webview2"
 
 PRIVATE_CIDRS = (
     "127.0.0.0/8",
@@ -207,9 +217,21 @@ ALWAYS_DIRECT_DOMAINS = (
     "googlevideo.com",
     "ytimg.com",
     "youtu.be",
+    "ggpht.com",
+    "youtubei.googleapis.com",
+    "youtube.googleapis.com",
+    "youtubeembeddedplayer.googleapis.com",
+    "jnn-pa.googleapis.com",
+    "yt3.googleusercontent.com",
+    "yt-video-upload.l.google.com",
+    "wide-youtube.l.google.com",
+    "youtube-nocookie.com",
+    "youtube-ui.l.google.com",
+    "youtubekids.com",
     "discord.com",
     "discord.gg",
     "discordapp.com",
+    "discordapp.net",
     "discord.media",
     "discord.co",
     "vk.com",

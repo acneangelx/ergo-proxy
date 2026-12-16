@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import shutil
@@ -63,7 +64,7 @@ def create_runtime_bundle() -> Path:
     return BUNDLE_ZIP
 
 
-def build_exe() -> Path:
+def build_exe(deploy: bool = True) -> Path:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from src.icon_render import generate_ico
@@ -94,6 +95,14 @@ def build_exe() -> Path:
         "--paths",
         str(ROOT),
         "--collect-all",
+        "webview",
+        "--collect-all",
+        "pythonnet",
+        "--collect-all",
+        "clr_loader",
+        "--exclude-module",
+        "tkinter",
+        "--exclude-module",
         "customtkinter",
         "--exclude-module",
         "numpy",
@@ -109,6 +118,8 @@ def build_exe() -> Path:
         f"{BUNDLE_ZIP};.",
         "--add-data",
         f"{ICON_PATH};assets",
+        "--add-data",
+        f"{ROOT / 'src' / 'web_ui'};web_ui",
         "--distpath",
         str(DIST_DIR),
         "--workpath",
@@ -131,6 +142,11 @@ def build_exe() -> Path:
     sha_file.write_text(f"{digest}  ErgoProxy.exe\n", encoding="utf-8")
     print(f"SHA-256 written: {sha_file} ({digest})")
 
+    if not deploy:
+        size_mb = built_exe.stat().st_size / (1024 * 1024)
+        print(f"Built OK (no-deploy): {built_exe} ({size_mb:.2f} MB)")
+        return built_exe
+
     TARGET_DEPLOY.parent.mkdir(parents=True, exist_ok=True)
     try:
         shutil.copy2(built_exe, TARGET_DEPLOY)
@@ -143,5 +159,17 @@ def build_exe() -> Path:
         return built_exe
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Build ErgoProxy standalone executable.")
+    parser.add_argument(
+        "--no-deploy",
+        action="store_true",
+        help="Do not copy the built exe to TARGET_DEPLOY (build inside dist/ only).",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    build_exe()
+    args = _parse_args()
+    env_no_deploy = os.environ.get("ERGO_NO_DEPLOY", "").strip().lower() in ("1", "true", "yes")
+    build_exe(deploy=not (args.no_deploy or env_no_deploy))

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import base64
 import ctypes
+import ctypes.wintypes as wintypes
 import logging
 import os
+from pathlib import Path
+import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.request
 import winreg
 
@@ -32,6 +37,476 @@ _HWND_BROADCAST = 0xFFFF
 _WM_SETTINGCHANGE = 0x001A
 _SMTO_ABORTIFHUNG = 0x0002
 _ERROR_ALREADY_EXISTS = 183
+
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_PROCESS_TERMINATE = 0x0001
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+_WM_DESTROY = 0x0002
+_WM_CLOSE = 0x0010
+_WM_QUERYENDSESSION = 0x0011
+_WM_ENDSESSION = 0x0016
+_WM_POWERBROADCAST = 0x0218
+_PBT_APMRESUMESUSPEND = 0x0007
+_PBT_APMRESUMEAUTOMATIC = 0x0012
+
+
+class _JobIoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_uint64),
+        ("WriteOperationCount", ctypes.c_uint64),
+        ("OtherOperationCount", ctypes.c_uint64),
+        ("ReadTransferCount", ctypes.c_uint64),
+        ("WriteTransferCount", ctypes.c_uint64),
+        ("OtherTransferCount", ctypes.c_uint64),
+    ]
+
+
+class _JobBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JobExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobBasicLimitInformation),
+        ("IoInfo", _JobIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", wintypes.LONG),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+_K32 = None
+if sys.platform == "win32":
+    _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _K32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    _K32.CreateJobObjectW.restype = ctypes.c_void_p
+    _K32.SetInformationJobObject.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+    ]
+    _K32.SetInformationJobObject.restype = ctypes.c_int
+    _K32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    _K32.AssignProcessToJobObject.restype = ctypes.c_int
+    _K32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _K32.OpenProcess.restype = ctypes.c_void_p
+    _K32.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+    _K32.TerminateProcess.restype = wintypes.BOOL
+    _K32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    _K32.WaitForSingleObject.restype = wintypes.DWORD
+    _K32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _K32.CloseHandle.restype = wintypes.BOOL
+    _K32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    _K32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    _K32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+    _K32.Process32FirstW.restype = wintypes.BOOL
+    _K32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+    _K32.Process32NextW.restype = wintypes.BOOL
+    _K32.QueryFullProcessImageNameW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _K32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _K32.GetCurrentProcess.argtypes = []
+    _K32.GetCurrentProcess.restype = ctypes.c_void_p
+    _K32.SetProcessWorkingSetSize.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    ]
+    _K32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+    _K32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    _K32.GetModuleHandleW.restype = ctypes.c_void_p
+
+
+class ProcessJobGuard:
+    """Win32 Job Object with KILL_ON_JOB_CLOSE so child processes never outlive ErgoProxy."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._job: int | None = None
+        if sys.platform != "win32" or _K32 is None:
+            return
+        job = _K32.CreateJobObjectW(None, None)
+        if not job:
+            logger.warning("CreateJobObjectW failed (err=%s)", ctypes.get_last_error())
+            return
+        info = _JobExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = (
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | _JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        )
+        ok = _K32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            logger.warning("SetInformationJobObject failed (err=%s)", ctypes.get_last_error())
+            _K32.CloseHandle(job)
+            return
+        self._job = job
+
+    @property
+    def is_active(self) -> bool:
+        return self._job is not None
+
+    def assign_pid(self, pid: int) -> bool:
+        if sys.platform != "win32" or _K32 is None or pid <= 0 or pid == os.getpid():
+            return False
+        with self._lock:
+            job = self._job
+            if not job:
+                return False
+            proc_handle = _K32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+            if not proc_handle:
+                logger.debug(
+                    "OpenProcess(%d) for Job assignment failed (err=%s)",
+                    pid,
+                    ctypes.get_last_error(),
+                )
+                return False
+            try:
+                ok = bool(_K32.AssignProcessToJobObject(job, proc_handle))
+                if not ok:
+                    logger.debug(
+                        "AssignProcessToJobObject(%d) failed (err=%s)",
+                        pid,
+                        ctypes.get_last_error(),
+                    )
+                return ok
+            finally:
+                _K32.CloseHandle(proc_handle)
+
+    def close(self) -> None:
+        if sys.platform != "win32" or _K32 is None:
+            self._job = None
+            return
+        with self._lock:
+            job = self._job
+            self._job = None
+        if job:
+            try:
+                _K32.CloseHandle(job)
+            except Exception:
+                pass
+
+
+def kill_orphan_process_by_path(exe_path: Path) -> int:
+    """Terminate lingering child processes whose exact full image path matches exe_path."""
+    if sys.platform != "win32" or _K32 is None:
+        return 0
+    target_norm = os.path.normcase(os.path.abspath(str(exe_path)))
+    snap = _K32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return 0
+
+    killed = 0
+    my_pid = os.getpid()
+    pe = _ProcessEntry32W()
+    pe.dwSize = ctypes.sizeof(pe)
+    buf = ctypes.create_unicode_buffer(1024)
+    try:
+        if not _K32.Process32FirstW(snap, ctypes.byref(pe)):
+            return 0
+        while True:
+            pid = int(pe.th32ProcessID)
+            if pid > 0 and pid != my_pid:
+                h_query = _K32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if h_query:
+                    img_norm = ""
+                    try:
+                        size = wintypes.DWORD(len(buf))
+                        if _K32.QueryFullProcessImageNameW(h_query, 0, buf, ctypes.byref(size)):
+                            img_norm = os.path.normcase(os.path.abspath(buf.value))
+                    finally:
+                        _K32.CloseHandle(h_query)
+                    if img_norm == target_norm:
+                        h_term = _K32.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE, False, pid)
+                        if not h_term:
+                            h_term = _K32.OpenProcess(_PROCESS_TERMINATE, False, pid)
+                        if h_term:
+                            try:
+                                if _K32.TerminateProcess(h_term, 1):
+                                    _K32.WaitForSingleObject(h_term, 1500)
+                                    killed += 1
+                                    logger.info("Terminated orphan process %s (pid=%d)", exe_path.name, pid)
+                            finally:
+                                _K32.CloseHandle(h_term)
+            if not _K32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    except Exception as exc:
+        logger.debug("kill_orphan_process_by_path error: %s", exc)
+    finally:
+        _K32.CloseHandle(snap)
+    return killed
+
+
+class SystemLifecycleWatcher:
+    """Invisible Win32 top-level window listening for shutdown/logoff and wake-from-sleep."""
+
+    def __init__(
+        self,
+        on_session_end: Callable[[], None] | None = None,
+        on_system_resume: Callable[[], None] | None = None,
+    ) -> None:
+        self._on_session_end = on_session_end
+        self._on_system_resume = on_system_resume
+        self._lock = threading.Lock()
+        self._hwnd: int = 0
+        self._thread: threading.Thread | None = None
+        self._session_ended = False
+        self._last_resume_ts = 0.0
+        self._wndproc_ref = None
+
+    def start(self) -> None:
+        if sys.platform != "win32" or _K32 is None:
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            ready = threading.Event()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                args=(ready,),
+                name="ErgoLifecycleWatcher",
+                daemon=True,
+            )
+            self._thread.start()
+        ready.wait(timeout=1.5)
+
+    def _run_loop(self, ready: threading.Event) -> None:
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        lresult_type = ctypes.c_ssize_t
+        wndproc_type = ctypes.WINFUNCTYPE(
+            lresult_type,
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        )
+
+        class _WndClassExW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", wndproc_type),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", ctypes.c_void_p),
+                ("hIcon", ctypes.c_void_p),
+                ("hCursor", ctypes.c_void_p),
+                ("hbrBackground", ctypes.c_void_p),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+                ("hIconSm", ctypes.c_void_p),
+            ]
+
+        u32.DefWindowProcW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        u32.DefWindowProcW.restype = lresult_type
+        u32.RegisterClassExW.argtypes = [ctypes.POINTER(_WndClassExW)]
+        u32.RegisterClassExW.restype = wintypes.ATOM
+        u32.CreateWindowExW.argtypes = [
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HWND,
+            wintypes.HMENU,
+            ctypes.c_void_p,
+            wintypes.LPVOID,
+        ]
+        u32.CreateWindowExW.restype = wintypes.HWND
+        u32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        u32.GetMessageW.restype = wintypes.BOOL
+        u32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.TranslateMessage.restype = wintypes.BOOL
+        u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        u32.DispatchMessageW.restype = lresult_type
+        u32.DestroyWindow.argtypes = [wintypes.HWND]
+        u32.DestroyWindow.restype = wintypes.BOOL
+        u32.PostQuitMessage.argtypes = [ctypes.c_int]
+        u32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
+
+        watcher = self
+
+        @wndproc_type
+        def _wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == _WM_QUERYENDSESSION:
+                return 1
+            if msg == _WM_ENDSESSION:
+                if wparam:
+                    with watcher._lock:
+                        already = watcher._session_ended
+                        watcher._session_ended = True
+                    if not already and watcher._on_session_end is not None:
+                        try:
+                            watcher._on_session_end()
+                        except Exception as exc:
+                            logger.warning("Session end cleanup failed: %s", exc)
+                return 0
+            if msg == _WM_POWERBROADCAST:
+                if wparam in (_PBT_APMRESUMESUSPEND, _PBT_APMRESUMEAUTOMATIC):
+                    now = time.monotonic()
+                    fire = False
+                    with watcher._lock:
+                        if now - watcher._last_resume_ts >= 3.0:
+                            watcher._last_resume_ts = now
+                            fire = True
+                    if fire and watcher._on_system_resume is not None:
+                        threading.Thread(
+                            target=watcher._on_system_resume,
+                            name="ErgoSystemResume",
+                            daemon=True,
+                        ).start()
+                return 1
+            if msg == _WM_CLOSE:
+                u32.DestroyWindow(hwnd)
+                return 0
+            if msg == _WM_DESTROY:
+                u32.PostQuitMessage(0)
+                return 0
+            return u32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        self._wndproc_ref = _wnd_proc
+        hinst = _K32.GetModuleHandleW(None)
+        cls_name = f"ErgoProxyLifecycle_{os.getpid()}_{id(self)}"
+        wc = _WndClassExW()
+        wc.cbSize = ctypes.sizeof(wc)
+        wc.lpfnWndProc = _wnd_proc
+        wc.hInstance = hinst
+        wc.lpszClassName = cls_name
+
+        atom = u32.RegisterClassExW(ctypes.byref(wc))
+        if not atom:
+            ready.set()
+            return
+        # Invisible top-level window (parent=None) receives WM_ENDSESSION and WM_POWERBROADCAST.
+        hwnd = u32.CreateWindowExW(0, cls_name, "ErgoLifecycle", 0, 0, 0, 0, 0, None, None, hinst, None)
+        with self._lock:
+            self._hwnd = int(hwnd or 0)
+        ready.set()
+        if not hwnd:
+            u32.UnregisterClassW(cls_name, hinst)
+            return
+
+        msg = wintypes.MSG()
+        try:
+            while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                u32.TranslateMessage(ctypes.byref(msg))
+                u32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            with self._lock:
+                self._hwnd = 0
+            try:
+                u32.UnregisterClassW(cls_name, hinst)
+            except Exception:
+                pass
+            self._wndproc_ref = None
+
+    def stop(self) -> None:
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            hwnd = self._hwnd
+            thread = self._thread
+        if hwnd:
+            try:
+                u32 = ctypes.WinDLL("user32", use_last_error=True)
+                u32.PostMessageW.argtypes = [
+                    wintypes.HWND,
+                    wintypes.UINT,
+                    wintypes.WPARAM,
+                    wintypes.LPARAM,
+                ]
+                u32.PostMessageW.restype = wintypes.BOOL
+                u32.PostMessageW(hwnd, _WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        with self._lock:
+            self._thread = None
+
+
+def trim_working_set() -> None:
+    """Ask Windows to trim non-essential working set pages when hiding UI to tray."""
+    if sys.platform != "win32" or _K32 is None:
+        return
+    try:
+        proc = _K32.GetCurrentProcess()
+        if proc:
+            _K32.SetProcessWorkingSetSize(proc, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+
+
+def get_local_ipv4() -> str:
+    """Return the primary local outbound IPv4 address via a zero-packet UDP connect."""
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.5)
+        sock.connect(("8.8.8.8", 53))
+        return str(sock.getsockname()[0] or "")
+    except OSError:
+        return ""
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 def is_admin() -> bool:
@@ -116,6 +591,22 @@ def build_no_proxy_value(extra_hosts: Iterable[str] = ()) -> str:
     return ",".join(items)
 
 
+def _broadcast_environment_change() -> None:
+    try:
+        res = ctypes.c_ulong(0)
+        ctypes.windll.user32.SendMessageTimeoutW(
+            _HWND_BROADCAST,
+            _WM_SETTINGCHANGE,
+            0,
+            "Environment",
+            _SMTO_ABORTIFHUNG,
+            300,
+            ctypes.byref(res),
+        )
+    except Exception as exc:
+        logger.warning("WM_SETTINGCHANGE broadcast failed: %s", exc)
+
+
 def set_antigravity_proxy(
     enabled: bool,
     proxy_url: str = f"http://127.0.0.1:{HTTP_PORT}",
@@ -148,19 +639,11 @@ def set_antigravity_proxy(
         except FileNotFoundError:
             pass
 
-    try:
-        res = ctypes.c_ulong(0)
-        ctypes.windll.user32.SendMessageTimeoutW(
-            _HWND_BROADCAST,
-            _WM_SETTINGCHANGE,
-            0,
-            "Environment",
-            _SMTO_ABORTIFHUNG,
-            1500,
-            ctypes.byref(res),
-        )
-    except Exception as exc:
-        logger.warning("WM_SETTINGCHANGE broadcast failed: %s", exc)
+    threading.Thread(
+        target=_broadcast_environment_change,
+        name="ErgoEnvBroadcast",
+        daemon=True,
+    ).start()
 
 
 def current_executable_command() -> tuple[str, str]:
@@ -256,3 +739,63 @@ def is_autostart_enabled(task_name: str = AUTOSTART_TASK_NAME) -> bool:
 def open_telegram_proxy(port: int = SOCKS_PORT) -> None:
     """Open Telegram Desktop's one-click SOCKS5 proxy confirmation dialog."""
     os.startfile(f"tg://socks?server=127.0.0.1&port={port}")
+
+
+def read_clipboard_text() -> str:
+    """Safely read Unicode text from the Windows clipboard without Tkinter."""
+    if sys.platform != "win32":
+        return ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_int
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = ctypes.c_int
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_int
+
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        handle = user32.GetClipboardData(13)  # CF_UNICODETEXT
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return str(ctypes.wstring_at(ptr) or "").strip()
+        finally:
+            kernel32.GlobalUnlock(handle)
+    except Exception:
+        return ""
+    finally:
+        try:
+            user32.CloseClipboard()
+        except Exception:
+            pass
+
+
+def open_logs_folder(log_path: Path) -> None:
+    """Open Explorer highlighting ergoproxy.log or opening its parent folder."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    if log_path.is_file():
+        subprocess.Popen(["explorer", f"/select,{log_path}"])
+    else:
+        os.startfile(str(log_path.parent))
+
+
+def show_error_dialog(title: str, message: str) -> None:
+    """Display a native Win32 modal error dialog (no Tkinter required)."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(None, str(message), str(title), 0x10)
+            return
+        except Exception:
+            pass
+    print(f"[{title}] {message}", file=sys.stderr)

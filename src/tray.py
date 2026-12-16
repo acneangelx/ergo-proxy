@@ -19,42 +19,58 @@ class TrayController:
         on_toggle: Callable[[], None],
         on_exit: Callable[[], None],
         is_enabled_fn: Callable[[], bool],
+        on_open_settings: Callable[[], None] | None = None,
         on_check_updates: Callable[[], None] | None = None,
         update_label_fn: Callable[[], str] | None = None,
         on_toggle_game_vpn: Callable[[], None] | None = None,
         is_game_vpn_enabled_fn: Callable[[], bool] | None = None,
+        show_game_vpn_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._on_open = on_open
         self._on_toggle = on_toggle
         self._on_exit = on_exit
         self._is_enabled = is_enabled_fn
+        self._on_open_settings = on_open_settings
         self._on_check_updates = on_check_updates
         self._update_label_fn = update_label_fn
         self._on_toggle_game_vpn = on_toggle_game_vpn
         self._is_game_vpn_enabled = is_game_vpn_enabled_fn
+        self._show_game_vpn = show_game_vpn_fn
 
         self._icons = {
             "off": render_icon_image("off", size=64),
             "on": render_icon_image("on", size=64),
             "busy": render_icon_image("busy", size=64),
+            "tun": render_icon_image("tun", size=64),
         }
 
-        items = [
+        items: list[pystray.MenuItem] = [
             pystray.MenuItem("Открыть ErgoProxy", lambda icon, item: self._on_open(), default=True),
             pystray.MenuItem(
                 lambda item: "Выключить" if self._is_enabled() else "Включить",
                 lambda icon, item: self._on_toggle(),
             ),
         ]
+        if self._on_open_settings is not None:
+            items.append(
+                pystray.MenuItem(
+                    "Настройки",
+                    lambda icon, item: self._on_open_settings(),
+                )
+            )
         if self._on_toggle_game_vpn is not None and self._is_game_vpn_enabled is not None:
             items.append(
                 pystray.MenuItem(
                     lambda item: (
                         "Выключить CS2 VPN"
                         if self._is_game_vpn_enabled()
-                        else "🎮 Включить CS2 / FACEIT VPN"
+                        else "Включить CS2 / FACEIT VPN"
                     ),
                     lambda icon, item: self._on_toggle_game_vpn(),
+                    visible=lambda item: bool(
+                        (self._show_game_vpn() if self._show_game_vpn else True)
+                        or self._is_game_vpn_enabled()
+                    ),
                 )
             )
         items.extend(

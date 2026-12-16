@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import re
 import tempfile
@@ -92,6 +93,38 @@ def parse_game_vpn_targets(raw: str) -> list[str]:
     return cidrs
 
 
+def clamp_window_opacity(value: object, default: float = 0.94) -> float:
+    """Parse window opacity and clamp safely to [0.82, 1.0]."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(0.82, min(1.0, round(num, 2)))
+
+
+YOUTUBE_WS_MODES: tuple[str, ...] = ("ws-disorder", "ws-fake", "ws-disorder2", "disabled")
+
+
+def normalize_theme_mode(value: object, default: str = "dark") -> str:
+    """Normalize theme mode into 'dark', 'light', or 'auto'."""
+    s = str(value or "").strip().lower()
+    if s in ("dark", "light", "auto"):
+        return s
+    return default
+
+
+def normalize_youtube_ws_mode(value: object, default: str = "ws-disorder") -> str:
+    """Normalize Zapret YouTube WS profile mode."""
+    s = str(value or "").strip().lower()
+    if s in YOUTUBE_WS_MODES:
+        return s
+    return default
+
+
 @dataclass
 class AppConfig:
     """Persistent user configuration for ErgoProxy."""
@@ -99,11 +132,15 @@ class AppConfig:
     subscription_url: str = ""
     cached_vless_links: list[str] = field(default_factory=list)
     zapret_strategy: str = "general (ALT11)"
+    youtube_ws_mode: str = "ws-disorder"
     auto_select_strategy: bool = True
     autostart: bool = False
     proxy_antigravity: bool = False
     custom_domains: list[str] = field(default_factory=list)
     game_vpn_targets: str = ""
+    show_cs2_on_main: bool = False
+    window_opacity: float = 0.94
+    theme_mode: str = "dark"
     auto_connect_on_start: bool = True
     dirty_proxy_set: bool = False
     dirty_ag_proxy_set: bool = False
@@ -122,11 +159,15 @@ class AppConfig:
             ],
             zapret_strategy=str(data.get("zapret_strategy", "general (ALT11)")).strip()
             or "general (ALT11)",
+            youtube_ws_mode=normalize_youtube_ws_mode(data.get("youtube_ws_mode", "ws-disorder")),
             auto_select_strategy=bool(data.get("auto_select_strategy", True)),
             autostart=bool(data.get("autostart", False)),
             proxy_antigravity=bool(data.get("proxy_antigravity", False)),
             custom_domains=normalize_domain_list(data.get("custom_domains", [])),
             game_vpn_targets=str(data.get("game_vpn_targets", "") or "").strip(),
+            show_cs2_on_main=bool(data.get("show_cs2_on_main", False)),
+            window_opacity=clamp_window_opacity(data.get("window_opacity", 0.94)),
+            theme_mode=normalize_theme_mode(data.get("theme_mode", "dark")),
             auto_connect_on_start=bool(data.get("auto_connect_on_start", True)),
             dirty_proxy_set=bool(data.get("dirty_proxy_set", False)),
             dirty_ag_proxy_set=bool(data.get("dirty_ag_proxy_set", False)),

@@ -9,6 +9,10 @@ import subprocess
 from collections import deque
 from pathlib import Path
 from threading import Thread
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .win_system import ProcessJobGuard
 
 logger = logging.getLogger("ErgoProxy")
 
@@ -31,18 +35,21 @@ YOUTUBE_WS_PROFILES = {
 }
 
 
-def _read_youtube_ws_vars(zapret_dir: Path) -> tuple[str, str]:
-    """Read YouTube WS mode from utils/youtube_ws.enabled matching service.bat logic."""
-    flag_file = zapret_dir / "utils" / "youtube_ws.enabled"
-    requested = "ws-disorder"
-    if flag_file.is_file():
-        try:
-            text = flag_file.read_text(encoding="utf-8", errors="replace")
-            m = re.search(r"(?im)^mode=([a-z][a-z0-9-]*)$", text.strip())
-            if m:
-                requested = m.group(1).lower()
-        except OSError:
-            pass
+def _read_youtube_ws_vars(zapret_dir: Path, mode_override: str | None = None) -> tuple[str, str]:
+    """Read YouTube WS mode from mode_override or utils/youtube_ws.enabled."""
+    if mode_override is not None and mode_override.strip():
+        requested = mode_override.strip().lower()
+    else:
+        flag_file = zapret_dir / "utils" / "youtube_ws.enabled"
+        requested = "ws-disorder"
+        if flag_file.is_file():
+            try:
+                text = flag_file.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r"(?im)^mode=([a-z][a-z0-9-]*)$", text.strip())
+                if m:
+                    requested = m.group(1).lower()
+            except OSError:
+                pass
 
     if requested == "disabled" or requested not in YOUTUBE_WS_PROFILES:
         return ("", "")
@@ -122,7 +129,11 @@ def tokenize_windows_cmdline(cmdline: str) -> list[str]:
     return tokens
 
 
-def parse_strategy_bat(bat_path: Path, zapret_dir: Path) -> list[str]:
+def parse_strategy_bat(
+    bat_path: Path,
+    zapret_dir: Path,
+    youtube_ws_mode: str | None = None,
+) -> list[str]:
     """Parse a Zapret 2.0.0 general*.bat file and return exact winws2.exe argument list."""
     raw_lines = bat_path.read_text(encoding="utf-8", errors="replace").splitlines()
     start_idx = -1
@@ -150,7 +161,7 @@ def parse_strategy_bat(bat_path: Path, zapret_dir: Path) -> list[str]:
     args_str = m.group(1)
 
     gf, gf_tcp, gf_udp = _read_game_filter_vars(zapret_dir)
-    yt_opts, yt_profile = _read_youtube_ws_vars(zapret_dir)
+    yt_opts, yt_profile = _read_youtube_ws_vars(zapret_dir, mode_override=youtube_ws_mode)
 
     replacements = {
         "%BIN%": ".\\",
@@ -183,14 +194,22 @@ def sync_ipset_exclude(zapret_dir: Path, ips: list[str]) -> Path:
         if cidr not in seen:
             seen.add(cidr)
             lines.append(cidr)
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    payload = "\n".join(lines) + "\n"
+    if target.is_file():
+        try:
+            if target.read_text(encoding="utf-8", errors="replace") == payload:
+                return target
+        except OSError:
+            pass
+    target.write_text(payload, encoding="utf-8")
     return target
 
 
 class ZapretRunner:
     """Manages hidden background execution of winws2.exe."""
 
-    def __init__(self) -> None:
+    def __init__(self, job_guard: ProcessJobGuard | None = None) -> None:
+        self._job_guard = job_guard
         self._proc: subprocess.Popen | None = None
         self._logs: deque[str] = deque(maxlen=80)
 
@@ -200,7 +219,13 @@ class ZapretRunner:
     def recent_logs(self) -> list[str]:
         return list(self._logs)
 
-    def start(self, bat_path: Path, zapret_dir: Path, exclude_ips: list[str] | None = None) -> None:
+    def start(
+        self,
+        bat_path: Path,
+        zapret_dir: Path,
+        exclude_ips: list[str] | None = None,
+        youtube_ws_mode: str | None = None,
+    ) -> None:
         self.stop()
         sync_ipset_exclude(zapret_dir, exclude_ips or [])
 
@@ -208,7 +233,7 @@ class ZapretRunner:
         if not winws.is_file():
             raise FileNotFoundError(f"Не найден бинарник Zapret: {winws}")
 
-        args = parse_strategy_bat(bat_path, zapret_dir)
+        args = parse_strategy_bat(bat_path, zapret_dir, youtube_ws_mode=youtube_ws_mode)
         cmd = [str(winws)] + args
 
         si = subprocess.STARTUPINFO()
@@ -227,6 +252,8 @@ class ZapretRunner:
             creationflags=_CREATE_NO_WINDOW,
             startupinfo=si,
         )
+        if self._job_guard is not None and self._proc.pid:
+            self._job_guard.assign_pid(self._proc.pid)
         Thread(target=self._drain_output, args=(self._proc,), daemon=True).start()
 
     def _drain_output(self, proc: subprocess.Popen) -> None:
@@ -244,23 +271,28 @@ class ZapretRunner:
     def stop(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
+        need_taskkill = proc is None
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    proc.kill()
-                    proc.wait(timeout=2)
+                    proc.terminate()
+                    proc.wait(timeout=3)
                 except Exception:
-                    pass
-        # Also stop stray winws2.exe launched from our runtime dir if orphaned.
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", "winws2.exe"],
-                capture_output=True,
-                creationflags=_CREATE_NO_WINDOW,
-                timeout=3,
-            )
-        except Exception:
-            pass
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+            need_taskkill = proc.poll() is None
+
+        # Only invoke taskkill for initial orphan sweep (proc is None) or if terminate/kill failed.
+        if need_taskkill:
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", "winws2.exe"],
+                    capture_output=True,
+                    creationflags=_CREATE_NO_WINDOW,
+                    timeout=3,
+                )
+            except Exception:
+                pass

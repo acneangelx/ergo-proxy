@@ -7,7 +7,10 @@ import ipaddress
 import json
 import socket
 import ssl
+import threading
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .constants import (
@@ -180,6 +183,8 @@ def parse_vless_uri(uri: str, tag: str = "node-0") -> dict:
         stream["grpcSettings"] = {
             "serviceName": service_name,
             "multiMode": q("mode").lower() == "multi",
+            "idle_timeout": 60,
+            "health_check_timeout": 15,
         }
     elif network == "ws":
         ws_settings: dict = {"path": q("path") or "/"}
@@ -219,6 +224,12 @@ def parse_vless_uri(uri: str, tag: str = "node-0") -> dict:
             tls_settings["allowInsecure"] = True
         stream["tlsSettings"] = tls_settings
 
+    stream["sockopt"] = {
+        "tcpKeepAliveIdle": 30,
+        "tcpKeepAliveInterval": 10,
+        "tcpNoDelay": True,
+    }
+
     return {
         "tag": tag,
         "protocol": "vless",
@@ -227,34 +238,113 @@ def parse_vless_uri(uri: str, tag: str = "node-0") -> dict:
     }
 
 
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: dict[str, tuple[float, str]] = {}
+_DNS_CACHE_TTL_SEC = 600.0
+
+
+def _resolve_host_ipv4(host: str) -> str:
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(host)
+        if cached is not None and (now - cached[0]) < _DNS_CACHE_TTL_SEC:
+            return cached[1]
+    ip_str = ""
+    try:
+        resolved = socket.gethostbyname(host)
+        addr = ipaddress.ip_address(resolved)
+        if addr.version == 4:
+            ip_str = str(addr)
+    except Exception:
+        ip_str = ""
+    if ip_str:
+        with _DNS_CACHE_LOCK:
+            _DNS_CACHE[host] = (time.monotonic(), ip_str)
+    return ip_str
+
+
 def extract_server_ips(links: list[str]) -> list[str]:
     """Return unique IPv4 addresses for all servers referenced in vless:// links."""
-    ips: list[str] = []
-    seen: set[str] = set()
+    hosts: list[str] = []
+    seen_hosts: set[str] = set()
     for link in links:
         try:
             host = (urlparse(link.strip()).hostname or "").strip()
         except Exception:
             continue
-        if not host:
-            continue
-        ip_str = ""
+        if host and host not in seen_hosts:
+            seen_hosts.add(host)
+            hosts.append(host)
+
+    resolved_map: dict[str, str] = {}
+    to_lookup: list[str] = []
+    for host in hosts:
         try:
             addr = ipaddress.ip_address(host)
             if addr.version == 4:
-                ip_str = str(addr)
+                resolved_map[host] = str(addr)
+            else:
+                resolved_map[host] = ""
         except ValueError:
-            try:
-                resolved = socket.gethostbyname(host)
-                addr = ipaddress.ip_address(resolved)
-                if addr.version == 4:
-                    ip_str = str(addr)
-            except Exception:
-                ip_str = ""
-        if ip_str and ip_str not in seen:
-            seen.add(ip_str)
+            to_lookup.append(host)
+
+    if len(to_lookup) == 1:
+        resolved_map[to_lookup[0]] = _resolve_host_ipv4(to_lookup[0])
+    elif len(to_lookup) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(to_lookup))) as pool:
+            for host, ip_str in zip(to_lookup, pool.map(_resolve_host_ipv4, to_lookup)):
+                resolved_map[host] = ip_str
+
+    ips: list[str] = []
+    seen_ips: set[str] = set()
+    for host in hosts:
+        ip_str = resolved_map.get(host, "")
+        if ip_str and ip_str not in seen_ips:
+            seen_ips.add(ip_str)
             ips.append(ip_str)
     return ips
+
+
+def summarize_vless_links(links: list[str]) -> list[dict[str, object]]:
+    """Return safe, redacted display metadata (name, transport, security, port) for cached VLESS links."""
+    transport_labels = {
+        "xhttp": "XHTTP",
+        "splithttp": "XHTTP",
+        "grpc": "gRPC",
+        "raw": "TCP",
+        "tcp": "TCP",
+        "ws": "WS",
+        "httpupgrade": "HTTPUpgrade",
+    }
+    security_labels = {
+        "reality": "REALITY",
+        "tls": "TLS",
+        "none": "NONE",
+    }
+    summary: list[dict[str, object]] = []
+    for idx, raw in enumerate(links, start=1):
+        try:
+            parsed = urlparse(str(raw).strip())
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            raw_type = str((params.get("type") or ["tcp"])[0] or "tcp").lower().strip()
+            sec = str((params.get("security") or ["none"])[0] or "none").lower().strip()
+            name = unquote((parsed.fragment or "").strip()) or f"Server {idx}"
+            port = int(parsed.port or 443)
+        except Exception:
+            name = f"Server {idx}"
+            raw_type = "tcp"
+            sec = "none"
+            port = 443
+        summary.append(
+            {
+                "index": idx,
+                "name": name,
+                "transport": transport_labels.get(raw_type, raw_type.upper() or "TCP"),
+                "security": security_labels.get(sec, sec.upper() or "NONE"),
+                "port": port,
+            }
+        )
+    return summary
 
 
 def build_xray_config(
@@ -277,7 +367,7 @@ def build_xray_config(
             "port": socks_port,
             "protocol": "socks",
             "settings": {"auth": "noauth", "udp": True},
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True},
             "tag": "socks-in",
         },
         {
@@ -285,7 +375,7 @@ def build_xray_config(
             "port": http_port,
             "protocol": "http",
             "settings": {"allowTransparent": False},
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True},
             "tag": "http-in",
         },
     ]
@@ -350,8 +440,23 @@ def build_xray_config(
 
     cfg: dict = {
         "log": {"loglevel": "warning"},
+        "policy": {
+            "levels": {
+                "0": {"handshake": 4, "connIdle": 300, "uplinkOnly": 2, "downlinkOnly": 5}
+            },
+            "system": {"statsInboundUplink": False, "statsInboundDownlink": False},
+        },
         "inbounds": inbounds,
-        "outbounds": node_outbounds + [{"tag": "direct", "protocol": "freedom"}],
+        "outbounds": node_outbounds
+        + [
+            {
+                "tag": "direct",
+                "protocol": "freedom",
+                "streamSettings": {
+                    "sockopt": {"domainStrategy": "UseIPv4", "tcpNoDelay": True}
+                },
+            }
+        ],
         "routing": {
             "domainStrategy": "AsIs",
             "rules": rules,
@@ -362,11 +467,11 @@ def build_xray_config(
         cfg["burstObservatory"] = {
             "subjectSelector": ["node-"],
             "pingConfig": {
-                "destination": "http://cp.cloudflare.com/",
+                "destination": "http://cp.cloudflare.com/generate_204",
                 "connectivity": "",
-                "interval": "2m",
+                "interval": "30s",
                 "sampling": 2,
-                "timeout": "4s",
+                "timeout": "3s",
             },
         }
         cfg["routing"]["balancers"] = [

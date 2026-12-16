@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import socket
 import ssl
+import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -70,13 +72,25 @@ DEFAULT_TARGETS: tuple[TestTarget, ...] = (
     TestTarget("CloudflareCDN", "https://cdnjs.cloudflare.com", "other", 1),
 )
 
+SUSTAINED_READ_BYTES = 32 * 1024  # Exceeds the 16-20 KB TSPU DPI cutoff threshold.
+
+DISCORD_VOICE_STUN_TARGET = TestTarget(
+    "DiscordVoiceUDP",
+    "stun://stun.l.google.com:19302",
+    "discord",
+    3,
+)
+
 QUICK_HEALTH_TARGETS: tuple[TestTarget, ...] = (
     TestTarget("YouTubeWeb", "https://www.youtube.com", "youtube", 3),
     TestTarget("YouTubeVideoRedirect", "https://redirector.googlevideo.com", "youtube", 3),
     TestTarget("DiscordMain", "https://discord.com", "discord", 3),
+    TestTarget("DiscordGateway", "https://gateway.discord.gg", "discord", 3),
+    DISCORD_VOICE_STUN_TARGET,
 )
 
 INTERNET_SANITY_URL = "https://ya.ru"
+INTERNET_SANITY_URLS: tuple[str, ...] = (INTERNET_SANITY_URL, "https://vk.com")
 
 FAST_STRATEGY_PRIORITY: tuple[str, ...] = (
     "general (ALT11)",
@@ -90,6 +104,19 @@ FAST_STRATEGY_PRIORITY: tuple[str, ...] = (
 )
 
 ProbeFn = Callable[[str, float], tuple[bool, str, float, str]]
+
+_SSL_CTX_LOCK = threading.Lock()
+_SSL_CTX: ssl.SSLContext | None = None
+
+
+def _get_ssl_context() -> ssl.SSLContext:
+    """Return a lazily initialized shared default SSLContext (avoids repeated CryptoAPI loads)."""
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        with _SSL_CTX_LOCK:
+            if _SSL_CTX is None:
+                _SSL_CTX = ssl.create_default_context()
+    return _SSL_CTX
 
 
 def categorize_target(name: str, url: str) -> tuple[str, int]:
@@ -158,41 +185,170 @@ def select_fast_strategies(all_strategies: list[str], limit: int = 8) -> list[st
     return chosen
 
 
-def probe_https_target(url: str, timeout: float = 2.5) -> tuple[bool, str, float, str]:
-    """Perform a direct TCP+TLS+HEAD probe bypassing Windows PAC and proxy env vars."""
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-    path = parsed.path or "/"
-    if parsed.query:
-        path = f"{path}?{parsed.query}"
+def probe_stun_target(
+    host: str,
+    port: int = 19302,
+    timeout: float = 2.0,
+) -> tuple[bool, str, float, str]:
+    """Perform an RFC 5389 UDP STUN Binding probe (tests Discord/WebRTC voice UDP bypass)."""
     if not host:
-        return (False, "error", 0.0, "empty host")
+        return (False, "error", 0.0, "empty STUN host")
 
     start = time.monotonic()
+    sock: socket.socket | None = None
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+        if not infos:
+            return (False, "error", 0.0, "no IPv4 STUN address")
+        target_addr = infos[0][4]
+
+        tid = os.urandom(12)
+        packet = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tid
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+        deadline = start + max(0.2, timeout)
+        for attempt in range(2):
+            rem = deadline - time.monotonic()
+            if rem <= 0.02:
+                break
+            step_timeout = min(rem, max(0.2, timeout * 0.55)) if attempt == 0 else rem
+            sock.settimeout(step_timeout)
+            sock.sendto(packet, target_addr)
+            try:
+                while True:
+                    rem_read = deadline - time.monotonic()
+                    if rem_read <= 0.01:
+                        raise TimeoutError("STUN timeout")
+                    sock.settimeout(rem_read)
+                    data, _ = sock.recvfrom(512)
+                    if len(data) >= 20 and data[:2] == b"\x01\x01" and data[8:20] == tid:
+                        elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
+                        return (True, "ok", elapsed_ms, "STUN Binding OK")
+            except (TimeoutError, socket.timeout):
+                if attempt == 0 and (deadline - time.monotonic()) > 0.1:
+                    continue
+                elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
+                return (False, "timeout", elapsed_ms, "STUN UDP timeout")
+        elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
+        return (False, "timeout", elapsed_ms, "STUN UDP timeout")
+    except OSError as exc:
+        elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
+        return (False, "error", elapsed_ms, str(exc))
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _parse_http_head(head_bytes: bytes) -> tuple[str, int | None, bool, str]:
+    lines = head_bytes.decode("ascii", errors="replace").split("\r\n")
+    status_line = lines[0].strip() if lines else ""
+    parts = status_line.split()
+    status_code = parts[1] if len(parts) >= 2 else ""
+    content_length: int | None = None
+    is_chunked = False
+    for line in lines[1:]:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kl = k.strip().lower()
+        vl = v.strip()
+        if kl == "content-length":
+            try:
+                content_length = max(0, int(vl))
+            except ValueError:
+                pass
+        elif kl == "transfer-encoding" and "chunked" in vl.lower():
+            is_chunked = True
+    return (status_line, content_length, is_chunked, status_code)
+
+
+def _probe_http_once(
+    scheme: str,
+    host: str,
+    port: int,
+    path: str,
+    timeout: float,
+    target_bytes: int = SUSTAINED_READ_BYTES,
+) -> tuple[bool, str, float, str]:
+    start = time.monotonic()
+    deadline = start + max(0.2, timeout)
     raw_sock: socket.socket | None = None
     conn: socket.socket | None = None
+    status_line = ""
+    total_bytes = 0
     try:
-        raw_sock = socket.create_connection((host, port), timeout=timeout)
-        raw_sock.settimeout(timeout)
-        if parsed.scheme.lower() == "https":
-            ctx = ssl.create_default_context()
+        raw_sock = socket.create_connection((host, port), timeout=max(0.2, deadline - time.monotonic()))
+        raw_sock.settimeout(max(0.1, deadline - time.monotonic()))
+        if scheme == "https":
+            ctx = _get_ssl_context()
             conn = ctx.wrap_socket(raw_sock, server_hostname=host)
-            conn.settimeout(timeout)
+            conn.settimeout(max(0.1, deadline - time.monotonic()))
         else:
             conn = raw_sock
 
         req = (
-            f"HEAD {path} HTTP/1.1\r\n"
+            f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}\r\n"
-            "User-Agent: ErgoProxy-Probe/1.0\r\n"
+            "User-Agent: Mozilla/5.0\r\n"
+            "Accept-Encoding: identity\r\n"
             "Connection: close\r\n\r\n"
         ).encode("ascii", errors="ignore")
         conn.sendall(req)
-        resp = conn.recv(512)
+
+        header_buf = bytearray()
+        headers_parsed = False
+        content_length: int | None = None
+        is_chunked = False
+        body_bytes = 0
+        tail_buf = b""
+
+        while total_bytes < target_bytes:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError("HTTP read deadline exceeded")
+            conn.settimeout(rem)
+            chunk = conn.recv(8192)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+
+            if not headers_parsed:
+                header_buf.extend(chunk)
+                sep = header_buf.find(b"\r\n\r\n")
+                if sep != -1:
+                    headers_parsed = True
+                    status_line, content_length, is_chunked, status_code = _parse_http_head(
+                        bytes(header_buf[:sep])
+                    )
+                    body_start = bytes(header_buf[sep + 4 :])
+                    body_bytes = len(body_start)
+                    if status_code in ("204", "304"):
+                        break
+                    if content_length is not None and body_bytes >= content_length:
+                        break
+                    if is_chunked:
+                        tail_buf = body_start[-16:]
+                        if body_start.startswith(b"0\r\n\r\n") or tail_buf.endswith(b"\r\n0\r\n\r\n"):
+                            break
+                elif len(header_buf) > 32768:
+                    break
+            else:
+                body_bytes += len(chunk)
+                if content_length is not None and body_bytes >= content_length:
+                    break
+                if is_chunked:
+                    tail_buf = (tail_buf + chunk)[-16:]
+                    if tail_buf.endswith(b"\r\n0\r\n\r\n"):
+                        break
+
+        if not headers_parsed and header_buf.startswith(b"HTTP/"):
+            status_line = bytes(header_buf).split(b"\r\n", 1)[0].decode("ascii", errors="replace").strip()
+
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
-        if resp.startswith(b"HTTP/"):
-            status_line = resp.split(b"\r\n", 1)[0].decode("ascii", errors="replace").strip()
+        if status_line.startswith("HTTP/"):
             return (True, "ok", elapsed_ms, status_line)
         return (False, "reset", elapsed_ms, "empty or non-HTTP response")
     except ssl.SSLError as exc:
@@ -200,10 +356,13 @@ def probe_https_target(url: str, timeout: float = 2.5) -> tuple[bool, str, float
         return (False, "ssl_error", elapsed_ms, str(exc))
     except (TimeoutError, socket.timeout) as exc:
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
+        if status_line.startswith("HTTP/"):
+            return (False, "dpi_stall", elapsed_ms, f"stalled after {total_bytes}B: {exc}")
         return (False, "timeout", elapsed_ms, str(exc))
     except ConnectionResetError as exc:
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
-        return (False, "reset", elapsed_ms, str(exc))
+        tag = "dpi_stall" if status_line.startswith("HTTP/") else "reset"
+        return (False, tag, elapsed_ms, str(exc))
     except OSError as exc:
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
         return (False, "error", elapsed_ms, str(exc))
@@ -214,6 +373,34 @@ def probe_https_target(url: str, timeout: float = 2.5) -> tuple[bool, str, float
                     s.close()
                 except OSError:
                     pass
+
+
+def probe_https_target(url: str, timeout: float = 3.2) -> tuple[bool, str, float, str]:
+    """Perform a sustained 32KB direct GET or UDP STUN probe bypassing Windows PAC/proxy."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    if not host:
+        return (False, "error", 0.0, "empty host")
+
+    if scheme == "stun":
+        return probe_stun_target(host, parsed.port or 19302, timeout=min(timeout, 2.0))
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    res = _probe_http_once(scheme, host, port, path, timeout)
+    # Mirror browser behavior after Zapret's wssize-retry.lua intentionally drops the 1st packet on googlevideo.
+    if (
+        (host == "googlevideo.com" or host.endswith(".googlevideo.com"))
+        and not res[0]
+        and res[1] in ("reset", "dpi_stall")
+    ):
+        time.sleep(0.05)
+        return _probe_http_once(scheme, host, port, path, timeout)
+    return res
 
 
 def check_internet_alive(
@@ -227,7 +414,7 @@ def check_internet_alive(
 
 def evaluate_targets(
     targets: list[TestTarget] | tuple[TestTarget, ...],
-    timeout: float = 2.5,
+    timeout: float = 3.2,
     max_workers: int = 8,
     cancel_event: threading.Event | None = None,
     probe_fn: ProbeFn = probe_https_target,
@@ -254,24 +441,43 @@ def evaluate_targets(
 
 
 def quick_health_check(
-    timeout: float = 2.5,
+    timeout: float = 3.2,
     cancel_event: threading.Event | None = None,
     probe_fn: ProbeFn = probe_https_target,
 ) -> tuple[bool, bool, list[TargetProbeResult]]:
-    """Verify baseline internet connectivity and whether current Zapret unlocks YT + Discord."""
-    sanity_target = TestTarget("InternetSanity", INTERNET_SANITY_URL, "other", 1)
+    """Verify baseline internet connectivity and full YT (32KB) + Discord (32KB + Voice UDP) health."""
+    sanity_targets = [
+        TestTarget(f"InternetSanity{i + 1}", url, "other", 1)
+        for i, url in enumerate(INTERNET_SANITY_URLS)
+    ]
+    all_targets = [*sanity_targets, *QUICK_HEALTH_TARGETS]
     all_probes = evaluate_targets(
-        [sanity_target, *QUICK_HEALTH_TARGETS],
+        all_targets,
         timeout=timeout,
-        max_workers=4,
+        max_workers=len(all_targets),
         cancel_event=cancel_event,
         probe_fn=probe_fn,
     )
-    internet_ok = all_probes[0].ok if all_probes else False
-    dpi_results = all_probes[1:]
+    n_sanity = len(sanity_targets)
+    internet_ok = any(p.ok for p in all_probes[:n_sanity])
+    dpi_results = all_probes[n_sanity:]
+    by_name = {r.target.name: r for r in dpi_results}
+
     yt_passed = sum(1 for r in dpi_results if r.ok and r.target.category == "youtube")
     dc_passed = sum(1 for r in dpi_results if r.ok and r.target.category == "discord")
-    zapret_ok = yt_passed >= 1 and dc_passed >= 1
+    dc_total = sum(1 for r in dpi_results if r.target.category == "discord")
+
+    yt_web_ok = by_name["YouTubeWeb"].ok if "YouTubeWeb" in by_name else (yt_passed >= 1)
+    dc_main_ok = by_name["DiscordMain"].ok if "DiscordMain" in by_name else (dc_passed >= 1)
+    dc_voice_ok = by_name["DiscordVoiceUDP"].ok if "DiscordVoiceUDP" in by_name else True
+
+    zapret_ok = (
+        yt_passed >= 1
+        and yt_web_ok
+        and dc_main_ok
+        and dc_voice_ok
+        and dc_passed >= (2 if dc_total >= 2 else 1)
+    )
     return (internet_ok, zapret_ok, dpi_results)
 
 
@@ -336,7 +542,7 @@ def benchmark_strategies(
     *,
     stop_on_perfect: bool = False,
     settle_seconds: float = 0.6,
-    probe_timeout: float = 2.5,
+    probe_timeout: float = 3.2,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[int, int, str, StrategyResult | None], None] | None = None,
     probe_fn: ProbeFn = probe_https_target,

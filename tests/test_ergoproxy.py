@@ -23,24 +23,42 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src import controller as ctrl_mod  # noqa: E402
+from src import zapret_runner as zapret_mod  # noqa: E402
 from src.config import (  # noqa: E402
     AppConfig,
+    clamp_window_opacity,
     load_config,
     normalize_domain,
     normalize_domain_list,
+    normalize_theme_mode,
+    normalize_youtube_ws_mode,
     parse_game_vpn_targets,
     save_config,
 )
-from src.constants import DEFAULT_PROXY_DOMAINS, PRIVATE_CIDRS, RUNTIME_DIR  # noqa: E402
+from src.constants import (  # noqa: E402
+    APP_VERSION,
+    DEFAULT_PROXY_DOMAINS,
+    LOG_BACKUP_COUNT,
+    LOG_MAX_BYTES,
+    PRIVATE_CIDRS,
+    RUNTIME_DIR,
+    SUB_IDLE_BPS_THRESHOLD,
+    WATCHDOG_MAX_RESTARTS,
+)
+from src.domain_finder import search_service_domains  # noqa: E402
+from src.icon_render import generate_ico, render_icon_image  # noqa: E402
 from src.pac_server import PacServer, generate_pac_script  # noqa: E402
 from src.runtime_manager import RuntimeManager  # noqa: E402
 from src.strategy_tester import (  # noqa: E402
     INTERNET_SANITY_URL,
+    INTERNET_SANITY_URLS,
     TargetProbeResult,
     TestTarget,
+    _get_ssl_context,
     benchmark_strategies,
     load_test_targets,
     probe_https_target,
+    quick_health_check,
     rank_strategy_results,
     select_fast_strategies,
     summarize_strategy_result,
@@ -50,7 +68,9 @@ from src.subscription import (  # noqa: E402
     extract_server_ips,
     extract_vless_links,
     parse_vless_uri,
+    summarize_vless_links,
 )
+from src.theme import apply_hwnd_chrome, ensure_taskbar_tab, resolve_effective_theme, set_app_user_model_id  # noqa: E402
 from src.updater import (  # noqa: E402
     ReleaseInfo,
     check_for_update,
@@ -64,8 +84,14 @@ from src.updater import (  # noqa: E402
     same_path,
     swap_executable,
 )
-from src.win_system import build_no_proxy_value  # noqa: E402
-from src.zapret_runner import parse_strategy_bat, sync_ipset_exclude  # noqa: E402
+from src.win_system import (  # noqa: E402
+    ProcessJobGuard,
+    SystemLifecycleWatcher,
+    build_no_proxy_value,
+    trim_working_set,
+)
+from src.xray_runner import XrayRunner  # noqa: E402
+from src.zapret_runner import ZapretRunner, parse_strategy_bat, sync_ipset_exclude  # noqa: E402
 
 XRAY_EXE = Path(os.environ.get("ERGO_XRAY_EXE", r"D:\Happ\core\xray.exe"))
 ZAPRET_DIR = Path(os.environ.get("ERGO_ZAPRET_DIR", r"D:\Tools\zapret-discord-youtube-2.0.0"))
@@ -119,6 +145,26 @@ class SubscriptionAndXrayTests(unittest.TestCase):
         ips = extract_server_ips([SAMPLE_XHTTP, SAMPLE_GRPC])
         self.assertEqual(ips, ["198.51.100.10"])
 
+    def test_summarize_vless_links_redacts_secrets(self) -> None:
+        items = summarize_vless_links([SAMPLE_XHTTP, SAMPLE_GRPC, SAMPLE_RAW])
+        self.assertEqual(len(items), 3)
+        self.assertEqual(
+            items[0],
+            {"index": 1, "name": "Germany-1", "transport": "XHTTP", "security": "REALITY", "port": 2053},
+        )
+        self.assertEqual(
+            items[1],
+            {"index": 2, "name": "Germany-2", "transport": "gRPC", "security": "REALITY", "port": 2083},
+        )
+        self.assertEqual(
+            items[2],
+            {"index": 3, "name": "Germany-RAW", "transport": "TCP", "security": "REALITY", "port": 443},
+        )
+        raw_dump = json.dumps(items)
+        self.assertNotIn("11111111-2222", raw_dump)
+        self.assertNotIn("198.51.100.10", raw_dump)
+        self.assertNotIn(SYNTH_PBK, raw_dump)
+
     def test_xray_run_test_validates_all_configs(self) -> None:
         if not XRAY_EXE.is_file():
             self.skipTest(f"Missing {XRAY_EXE}")
@@ -131,6 +177,24 @@ class SubscriptionAndXrayTests(unittest.TestCase):
         for label, links in cases:
             with self.subTest(case=label):
                 cfg = build_xray_config(links, socks_port=18808, http_port=18809)
+                self.assertEqual(cfg["policy"]["levels"]["0"]["handshake"], 4)
+                for ib in cfg["inbounds"]:
+                    if ib.get("tag") in ("socks-in", "http-in"):
+                        self.assertTrue(ib["sniffing"].get("routeOnly"))
+                vless_nodes = [o for o in cfg["outbounds"] if o.get("protocol") == "vless"]
+                self.assertTrue(vless_nodes)
+                for node in vless_nodes:
+                    sockopt = node["streamSettings"].get("sockopt", {})
+                    self.assertTrue(sockopt.get("tcpNoDelay"))
+                    self.assertEqual(sockopt.get("tcpKeepAliveIdle"), 30)
+                direct_out = next(o for o in cfg["outbounds"] if o.get("tag") == "direct")
+                self.assertEqual(
+                    direct_out["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4"
+                )
+                if len(links) >= 2:
+                    ping_cfg = cfg["burstObservatory"]["pingConfig"]
+                    self.assertEqual(ping_cfg["interval"], "30s")
+                    self.assertIn("generate_204", ping_cfg["destination"])
                 direct_domain_rules = [
                     r.get("domain", [])
                     for r in cfg["routing"]["rules"]
@@ -154,6 +218,9 @@ class SubscriptionAndXrayTests(unittest.TestCase):
                     combined = res.stdout + res.stderr
                     self.assertEqual(res.returncode, 0, msg=f"{label} failed:\n{combined}")
                     self.assertIn("Configuration OK", combined)
+                    self.assertNotIn("freedom.domainStrategy", combined)
+                    if "grpc" not in label:
+                        self.assertNotIn("[Warning]", combined)
                 finally:
                     if os.path.exists(tmp.name):
                         os.unlink(tmp.name)
@@ -250,16 +317,28 @@ class PacAndConfigTests(unittest.TestCase):
             ("redirector.gvt1.com", "PROXY"),
             ("gvt2.com", "PROXY"),
             ("play.google.com", "PROXY"),
+            ("generativelanguage.googleapis.com", "PROXY"),
+            ("cloudcode-pa.googleapis.com", "PROXY"),
             ("www.youtube.com", "DIRECT"),
             ("rr3---sn-abc.googlevideo.com", "DIRECT"),
+            ("yt3.ggpht.com", "DIRECT"),
+            ("youtubei.googleapis.com", "DIRECT"),
+            ("jnn-pa.googleapis.com", "DIRECT"),
+            ("youtube.googleapis.com", "DIRECT"),
+            ("yt3.googleusercontent.com", "DIRECT"),
+            ("youtube-nocookie.com", "DIRECT"),
             ("discord.com", "DIRECT"),
             ("gateway.discord.gg", "DIRECT"),
+            ("cdn.discordapp.net", "DIRECT"),
+            ("fcdn.example.com", "DIRECT"),
             ("vk.com", "DIRECT"),
             ("2ip.ru", "DIRECT"),
             ("192.168.1.1", "DIRECT"),
             ("10.126.126.2", "DIRECT"),
             ("26.10.20.30", "DIRECT"),
             ("198.51.100.10", "DIRECT"),
+            ("::1", "DIRECT"),
+            ("fe80::1", "DIRECT"),
             ("localhost", "DIRECT"),
             ("example.org", "DIRECT"),
         ]
@@ -269,7 +348,9 @@ class PacAndConfigTests(unittest.TestCase):
             + f"const vectors = {json.dumps(test_vectors)};\n"
             + "for (const [host, expected] of vectors) {\n"
             + "  const res = FindProxyForURL('https://' + host + '/', host);\n"
-            + "  const ok = expected === 'PROXY' ? res.startsWith('PROXY 127.0.0.1:17809') : res === 'DIRECT';\n"
+            + "  const ok = expected === 'PROXY'\n"
+            + "    ? (res === 'PROXY 127.0.0.1:17809; SOCKS5 127.0.0.1:17808' && !res.includes('DIRECT'))\n"
+            + "    : res === 'DIRECT';\n"
             + "  if (!ok) { console.error('FAIL', host, 'expected', expected, 'got', res); process.exit(1); }\n"
             + "}\n"
             + "console.log('PAC_JS_OK', vectors.length);\n"
@@ -629,10 +710,12 @@ class GameVpnTests(unittest.TestCase):
                 self.assertTrue(ctrl.is_game_vpn_enabled)
                 self.assertEqual(ctrl.game_vpn_routes, ["203.0.113.25/32"])
                 self.assertEqual(statuses[-1], ("on", "Работает · CS2 VPN (точечный: 1 IP)"))
+                zapret_starts_before_disable = ctrl.zapret.start.call_count
 
                 ctrl.set_game_vpn(False)
                 self.assertTrue(ctrl.is_enabled)
                 self.assertFalse(ctrl.is_game_vpn_enabled)
+                self.assertEqual(ctrl.zapret.start.call_count, zapret_starts_before_disable)
                 self.assertEqual(statuses[-1], ("on", "Работает · Zapret + Proxy (1 серв.)"))
 
                 ctrl.set_game_vpn(True, targets_text="")
@@ -755,7 +838,7 @@ class StrategyTesterTests(unittest.TestCase):
             cfg_path = root / "config.json"
             active_strat = {"name": ""}
 
-            def _fake_zapret_start(bat_path, zapret_dir, exclude_ips=None):
+            def _fake_zapret_start(bat_path, zapret_dir, exclude_ips=None, youtube_ws_mode=None):
                 active_strat["name"] = Path(bat_path).stem
 
             def _fake_zapret_stop():
@@ -810,6 +893,728 @@ class StrategyTesterTests(unittest.TestCase):
                 ctrl.run_strategy_benchmark(mode="fast", cancel_event=cancel_ev, probe_fn=_fake_probe)
                 self.assertEqual(active_strat["name"], "general (ALT10)")
                 ctrl.shutdown()
+
+
+class V130RefactorTests(unittest.TestCase):
+    def test_v130_config_fields_and_opacity_clamping(self) -> None:
+        self.assertEqual(clamp_window_opacity(0.5), 0.82)
+        self.assertEqual(clamp_window_opacity(1.5), 1.0)
+        self.assertEqual(clamp_window_opacity("bad"), 0.94)
+        self.assertEqual(clamp_window_opacity(float("nan")), 0.94)
+        self.assertEqual(clamp_window_opacity(None), 0.94)
+        self.assertEqual(clamp_window_opacity(True), 0.94)
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            p.write_text(
+                json.dumps({"show_cs2_on_main": True, "window_opacity": 0.42}),
+                encoding="utf-8",
+            )
+            loaded = load_config(p)
+            self.assertTrue(loaded.show_cs2_on_main)
+            self.assertEqual(loaded.window_opacity, 0.82)
+
+            default_cfg = AppConfig.from_dict({})
+            self.assertFalse(default_cfg.show_cs2_on_main)
+            self.assertEqual(default_cfg.window_opacity, 0.94)
+
+    def test_zapret_runner_stop_skips_taskkill_after_clean_exit(self) -> None:
+        zr = ZapretRunner()
+        proc = MagicMock()
+        # Simulate clean exit after terminate()
+        proc.poll.side_effect = [None, 0]
+        zr._proc = proc
+
+        with patch.object(zapret_mod.subprocess, "run") as mock_run:
+            zr.stop()
+            proc.terminate.assert_called_once()
+            mock_run.assert_not_called()
+
+        # Simulate initial orphan sweep when _proc is None
+        zr._proc = None
+        with patch.object(zapret_mod.subprocess, "run") as mock_run:
+            zr.stop()
+            mock_run.assert_called_once()
+
+    def test_ssl_context_is_cached(self) -> None:
+        c1 = _get_ssl_context()
+        c2 = _get_ssl_context()
+        self.assertIs(c1, c2)
+
+    def test_domain_finder_v2fly_and_live_html_csp(self) -> None:
+        class MockDomainHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/v2fly/notion":
+                    body = (
+                        b"# Notion domains\n"
+                        b"notion.so\n"
+                        b"full:www.notion.com # homepage\n"
+                        b"notion.site @!cn\n"
+                        b"notion-static.com\n"
+                        b"doubleclick.net @ads\n"
+                        b"onlycn.cn @cn\n"
+                        b"regexp:^foo\n"
+                        b"include:notion-extra\n"
+                        b"vk.com\n"
+                    )
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/v2fly/notion-extra":
+                    # Intentional cyclic include back to notion + extra CDN
+                    body = b"include:notion\nnotionusercontent.com\n"
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/v2fly/figma":
+                    body = b"figma.com\n"
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/live/site":
+                    html = (
+                        b'<html><head>'
+                        b'<script src="https://static.figma.com/app.js"></script>'
+                        b'<link rel="stylesheet" href="https://cdn.sanity.io/styles.css">'
+                        b'<script src="https://mybucket.s3.amazonaws.com/bundle.js"></script>'
+                        b'<script src="https://www.googletagmanager.com/gtm.js"></script>'
+                        b'</head><body>Hello</body></html>'
+                    )
+                    self.send_response(200)
+                    self.send_header(
+                        "Content-Security-Policy",
+                        "default-src 'self' https://figma.site adora-start.js https://sentry.io https://s3.amazonaws.com;",
+                    )
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockDomainHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}/v2fly"
+            direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            # 1) v2fly parsing with comments, tags, include recursion & cycle guard, existing check
+            res = search_service_domains(
+                "notion",
+                existing_domains=["notion.so"],
+                v2fly_base_url=base,
+                opener=direct_opener,
+                use_proxy=False,
+            )
+            found_domains = {s.domain for s in res.suggestions}
+            self.assertIn("notion.com", found_domains)
+            self.assertIn("notion.site", found_domains)
+            self.assertIn("notion-static.com", found_domains)
+            self.assertIn("notionusercontent.com", found_domains)
+            self.assertNotIn("doubleclick.net", found_domains)
+            self.assertNotIn("onlycn.cn", found_domains)
+            self.assertNotIn("vk.com", found_domains)
+            self.assertIn("notion.so", res.already_present)
+            self.assertEqual(res.sources_used, ["v2fly"])
+
+            # 2) Auto live fallback when v2fly returns <= 1 domain ("figma")
+            with patch(
+                "src.domain_finder._parse_query",
+                return_value=("figma", "", f"http://127.0.0.1:{srv.server_port}/live/site"),
+            ):
+                res_figma = search_service_domains(
+                    "figma",
+                    v2fly_base_url=base,
+                    opener=direct_opener,
+                    use_proxy=False,
+                )
+            by_dom = {s.domain: s for s in res_figma.suggestions}
+            self.assertIn("figma.com", by_dom)
+            self.assertIn("figma.site", by_dom)
+            self.assertTrue(by_dom["figma.site"].recommended)
+            self.assertIn("sanity.io", by_dom)
+            self.assertFalse(by_dom["sanity.io"].recommended)
+            self.assertIn("mybucket.s3.amazonaws.com", by_dom)
+            self.assertNotIn("s3.amazonaws.com", by_dom)
+            self.assertNotIn("adora-start.js", by_dom)
+            self.assertNotIn("sentry.io", by_dom)
+            self.assertNotIn("googletagmanager.com", by_dom)
+            self.assertEqual(res_figma.sources_used, ["v2fly", "live"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_monochrome_icons_and_ui_imports(self) -> None:
+        raw_bytes: dict[str, bytes] = {}
+        for state in ("on", "off", "busy", "tun"):
+            img = render_icon_image(state, size=64)
+            self.assertEqual(img.mode, "RGBA")
+            self.assertEqual(img.size, (64, 64))
+            px = list(img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata())
+            self.assertTrue(any(a > 0 for _, _, _, a in px))
+            for r, g, b, a in px:
+                if a > 0:
+                    self.assertEqual((r, g), (g, b), msg=f"Non-monochrome pixel in state={state}")
+            raw_bytes[state] = img.tobytes()
+
+        # All 4 icon states are visually distinct
+        self.assertEqual(len(set(raw_bytes.values())), 4)
+
+        with tempfile.TemporaryDirectory() as td:
+            ico = generate_ico(Path(td) / "ergoproxy.ico")
+            self.assertTrue(ico.is_file())
+            self.assertGreater(ico.stat().st_size, 1000)
+
+        import src.theme  # noqa: F401
+        import src.tray  # noqa: F401
+        import src.ui as ui_mod  # noqa: F401
+
+        fake_ctrl = MagicMock()
+        fake_ctrl.cfg = AppConfig(
+            subscription_url="https://example.org/sub/secret",
+            cached_vless_links=[SAMPLE_XHTTP],
+            zapret_strategy="general (ALT11)",
+            custom_domains=["notion.so"],
+            show_cs2_on_main=False,
+            window_opacity=0.94,
+            theme_mode="dark",
+            auto_connect_on_start=False,
+        )
+        fake_ctrl.is_enabled = False
+        fake_ctrl.is_game_vpn_enabled = False
+        fake_ctrl.game_vpn_routes = []
+        fake_ctrl.status_state = "off"
+        fake_ctrl.status_text = "Выключено"
+        fake_ctrl.get_telemetry_snapshot.return_value = {
+            "enabled": False,
+            "status_state": "off",
+            "status_text": "Выключено",
+            "zapret_running": False,
+            "xray_running": False,
+            "game_vpn_enabled": False,
+            "game_vpn_routes": [],
+            "server_count": 1,
+            "strategy": "general (ALT11)",
+            "proxy_bps": 0,
+            "proxy_session_bytes": 0,
+        }
+        fake_ctrl.set_theme_mode.return_value = "light"
+        fake_ctrl.set_youtube_ws_mode.return_value = "ws-fake"
+        fake_ctrl.set_window_opacity.return_value = 0.88
+        fake_ctrl.set_custom_domains.return_value = ["figma.com"]
+
+        with (
+            patch.object(ui_mod, "ErgoController", return_value=fake_ctrl),
+            patch.object(ui_mod, "TrayController", return_value=MagicMock()),
+        ):
+            app = ui_mod.ErgoProxyApp(start_minimized=True)
+            app._strategies = ["general (ALT11)", "general (ALT10)"]
+            api = app.api
+
+            init_payload = api.get_initial_state()
+            json.dumps(init_payload)
+            self.assertEqual(init_payload["theme_mode"], "dark")
+            self.assertEqual(init_payload["youtube_ws_mode"], "ws-disorder")
+            self.assertEqual(init_payload["subscription_url"], "https://example.org/sub/secret")
+
+            ws_res = api.set_youtube_ws_mode("ws-fake")
+            json.dumps(ws_res)
+            self.assertEqual(ws_res, {"ok": True, "youtube_ws_mode": "ws-fake"})
+            self.assertNotIn("show_cs2_on_main", init_payload)
+            self.assertEqual(len(init_payload["servers"]), 1)
+            self.assertEqual(init_payload["servers"][0]["name"], "Germany-1")
+            self.assertEqual(init_payload["servers"][0]["transport"], "XHTTP")
+
+            theme_res = api.set_theme_mode("light")
+            json.dumps(theme_res)
+            self.assertTrue(theme_res["ok"])
+            self.assertEqual(theme_res["effective_theme"], "light")
+
+            op_res = api.set_window_opacity(0.88)
+            json.dumps(op_res)
+            self.assertTrue(op_res["ok"])
+            self.assertEqual(op_res["opacity"], 0.88)
+
+            def _fake_set_domains(lst):
+                cleaned = list(lst)
+                fake_ctrl.cfg.custom_domains = cleaned
+                return cleaned
+
+            fake_ctrl.set_custom_domains.side_effect = _fake_set_domains
+            dom_res = api.save_custom_domains(["figma.com"])
+            json.dumps(dom_res)
+            self.assertEqual(dom_res, {"ok": True, "domains": ["figma.com"]})
+
+            from types import SimpleNamespace
+            fake_search = SimpleNamespace(
+                query="notion",
+                suggestions=[
+                    SimpleNamespace(domain="notion.so", recommended=True, source="v2fly"),
+                    SimpleNamespace(domain="notion.site", recommended=True, source="html"),
+                    SimpleNamespace(domain="notion-status.com", recommended=False, source="v2fly"),
+                ],
+                already_present=[],
+                sources_used=["v2fly", "html"],
+                warning="",
+            )
+            with patch.object(ui_mod, "search_service_domains", return_value=fake_search) as m_search:
+                add_res = api.add_service_domains("notion")
+            json.dumps(add_res)
+            self.assertTrue(add_res["ok"])
+            self.assertTrue(m_search.call_args.kwargs.get("force_live"))
+            self.assertEqual(add_res["added"], ["notion.so", "notion.site"])
+            self.assertEqual(add_res["domains"], ["figma.com", "notion.so", "notion.site"])
+
+            rm_res = api.remove_custom_domain("notion.so")
+            json.dumps(rm_res)
+            self.assertEqual(rm_res, {"ok": True, "removed": "notion.so", "domains": ["figma.com", "notion.site"]})
+
+            telem = api.get_telemetry()
+            json.dumps(telem)
+            self.assertEqual(telem["strategy"], "general (ALT11)")
+
+    def test_v140_theme_telemetry_and_webui_assets(self) -> None:
+        self.assertEqual(normalize_theme_mode("LIGHT"), "light")
+        self.assertEqual(normalize_theme_mode("auto"), "auto")
+        self.assertEqual(normalize_theme_mode("invalid"), "dark")
+        self.assertEqual(resolve_effective_theme("light"), "light")
+        self.assertEqual(resolve_effective_theme("dark"), "dark")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            cfg = AppConfig(theme_mode="light", window_opacity=0.88, show_cs2_on_main=True)
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertEqual(loaded.theme_mode, "light")
+            self.assertEqual(loaded.window_opacity, 0.88)
+            self.assertTrue(loaded.show_cs2_on_main)
+
+        xr = XrayRunner()
+        self.assertEqual(xr.read_io_bytes(), 0)
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.pid = os.getpid()
+        xr._proc = fake_proc
+        val = xr.read_io_bytes()
+        self.assertIsInstance(val, int)
+        self.assertGreaterEqual(val, 0)
+
+        # Telemetry rate & PID restart accumulation check
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl._enabled = True
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.is_running.return_value = True
+                ctrl.xray = MagicMock()
+                ctrl.xray.is_running.return_value = True
+
+                samples = [(101, 1000, 10.0), (101, 5000, 11.0), (202, 400, 12.0)]
+                idx = {"i": 0}
+
+                def _next_snap():
+                    pid, b, _ = samples[idx["i"]]
+                    ctrl.xray.pid = pid
+                    ctrl.xray.read_io_bytes.return_value = b
+
+                with patch.object(ctrl_mod.time, "monotonic", side_effect=[10.0, 11.0, 12.0, 13.0]):
+                    _next_snap()
+                    s0 = ctrl.get_telemetry_snapshot()
+                    self.assertEqual(s0["proxy_bps"], 0)
+                    self.assertEqual(s0["proxy_session_bytes"], 1000)
+
+                    idx["i"] = 1
+                    _next_snap()
+                    s1 = ctrl.get_telemetry_snapshot()
+                    self.assertEqual(s1["proxy_bps"], 4000)
+                    self.assertEqual(s1["proxy_session_bytes"], 5000)
+
+                    idx["i"] = 2
+                    _next_snap()
+                    s2 = ctrl.get_telemetry_snapshot()
+                    self.assertEqual(s2["proxy_bps"], 0)
+                    self.assertEqual(s2["proxy_session_bytes"], 5400)
+
+                    ctrl._enabled = False
+                    s3 = ctrl.get_telemetry_snapshot()
+                    self.assertEqual(s3["proxy_session_bytes"], 0)
+                    self.assertEqual(s3["proxy_bps"], 0)
+
+        web_dir = ROOT / "src" / "web_ui"
+        index_html = (web_dir / "index.html").read_text(encoding="utf-8")
+        styles_css = (web_dir / "styles.css").read_text(encoding="utf-8")
+        app_js = (web_dir / "app.js").read_text(encoding="utf-8")
+        self.assertIn("globe-canvas", index_html)
+        self.assertIn("set-cs2-btn", index_html)
+        self.assertIn("view-zapret", index_html)
+        self.assertIn("view-proxy", index_html)
+        self.assertIn("settings-tabs", index_html)
+        self.assertIn("dom-add-btn", index_html)
+        self.assertIn("dom-chips-wrap", index_html)
+        self.assertIn("dom-edit-mode-btn", index_html)
+        self.assertIn("yt-ws-seg", index_html)
+        self.assertIn('class="setting-desc" id="yt-ws-hint"', index_html)
+        tab_gen_idx = index_html.find('id="tab-general"')
+        tab_cs2_idx = index_html.find('id="tab-cs2"')
+        yt_seg_idx = index_html.find('id="yt-ws-seg"')
+        self.assertGreater(yt_seg_idx, tab_gen_idx)
+        self.assertLess(yt_seg_idx, tab_cs2_idx)
+        self.assertNotIn("quick-theme-btn", index_html)
+        self.assertNotIn("main-cs2-bar", index_html)
+        self.assertNotIn("chk-show-cs2", index_html)
+        self.assertNotIn("dom-force-live", index_html)
+        self.assertNotIn("dom-results-list", index_html)
+        self.assertNotIn("dom-add-selected-btn", index_html)
+        self.assertIn('[data-theme="light"]', styles_css)
+        self.assertIn("GlobeRenderer", app_js)
+        self.assertNotRegex(index_html, r'(?:src|href)\s*=\s*["\']https?://')
+
+        # Enforce zero emoji pictographs across web_ui sources
+        for emoji_ch in ("📋", "⚙", "⚡", "▶", "⏹", "★", "✓", "△", "✕", "🔄", "👁"):
+            self.assertNotIn(emoji_ch, index_html)
+            self.assertNotIn(emoji_ch, app_js)
+
+        # Static cross-check: every els["..."] in app.js must be in cacheElements() AND index.html
+        import re as _re
+
+        html_ids = set(_re.findall(r'id="([^"]+)"', index_html))
+        cache_block = _re.search(r"function cacheElements\(\)\s*\{.*?const ids = \[(.*?)\];", app_js, _re.S)
+        self.assertIsNotNone(cache_block)
+        cached_ids = set(_re.findall(r'"([^"]+)"', cache_block.group(1)))
+        used_els = set(_re.findall(r'els\["([^"]+)"\]', app_js))
+        self.assertEqual(used_els - cached_ids, set(), msg="Uncached els[...] references in app.js")
+        self.assertEqual(used_els - html_ids, set(), msg="Missing DOM id(s) in index.html")
+
+        if NODE_EXE.is_file():
+            chk = subprocess.run(
+                [str(NODE_EXE), "--check", str(web_dir / "app.js")],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(chk.returncode, 0, msg=chk.stdout + chk.stderr)
+
+
+class V200ReliabilityAndPerfTests(unittest.TestCase):
+    def test_version_and_rotating_logging(self) -> None:
+        import logging
+
+        self.assertEqual(APP_VERSION, "2.0.0")
+        trim_working_set()
+
+        with tempfile.TemporaryDirectory() as td:
+            log_file = Path(td) / "ergo.log"
+            ctrl_mod.setup_logging(log_file)
+            root_logger = logging.getLogger()
+            try:
+                rotating = [
+                    h for h in root_logger.handlers
+                    if isinstance(h, logging.handlers.RotatingFileHandler)
+                ]
+                self.assertTrue(rotating)
+                self.assertEqual(rotating[0].maxBytes, LOG_MAX_BYTES)
+                self.assertEqual(rotating[0].backupCount, LOG_BACKUP_COUNT)
+            finally:
+                for h in list(root_logger.handlers):
+                    root_logger.removeHandler(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
+
+    def test_process_job_guard_kills_child_on_close(self) -> None:
+        guard = ProcessJobGuard()
+        if sys.platform == "win32":
+            self.assertTrue(guard.is_active)
+            self.assertFalse(guard.assign_pid(0))
+
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            if sys.platform == "win32":
+                self.assertTrue(guard.assign_pid(proc.pid))
+            guard.close()
+            if sys.platform == "win32":
+                rc = proc.wait(timeout=3)
+                self.assertIsNotNone(rc)
+        finally:
+            guard.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+    def test_lifecycle_watcher_start_and_stop(self) -> None:
+        watcher = SystemLifecycleWatcher()
+        watcher.start()
+        watcher.stop()
+        watcher.stop()
+
+    def test_quick_health_check_dual_sanity(self) -> None:
+        self.assertEqual(len(INTERNET_SANITY_URLS), 2)
+
+        def _fake_probe(url: str, timeout: float):
+            # First sanity fails, second succeeds -> internet is still alive
+            if url == INTERNET_SANITY_URLS[0]:
+                return (False, "timeout", 2000.0, "timed out")
+            if url == INTERNET_SANITY_URLS[1]:
+                return (True, "ok", 45.0, "HTTP/1.1 200 OK")
+            return (False, "reset", 300.0, "dpi reset")
+
+        internet_ok, zapret_ok, _ = quick_health_check(probe_fn=_fake_probe)
+        self.assertTrue(internet_ok)
+        self.assertFalse(zapret_ok)
+
+    def test_xray_runner_fast_poll_readiness_and_fail_fast(self) -> None:
+        import socket
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_exe = root / "xray.exe"
+            fake_exe.write_bytes(b"MZ")
+            cfg_path = root / "xray_cfg.json"
+            guard = MagicMock()
+            xr = XrayRunner(config_path=cfg_path, job_guard=guard)
+
+            # Bind ephemeral port to simulate fast port readiness
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            port = srv_sock.getsockname()[1]
+
+            try:
+                fake_proc = MagicMock()
+                fake_proc.poll.return_value = None
+                fake_proc.pid = 123456
+                fake_proc.stdout = None
+                with (
+                    patch("src.xray_runner.kill_orphan_process_by_path", return_value=0),
+                    patch("src.xray_runner.subprocess.Popen", return_value=fake_proc),
+                    patch("src.xray_runner.subprocess.run") as mock_run_test,
+                ):
+                    t0 = time.monotonic()
+                    xr.start(fake_exe, {"inbounds": [{"tag": "http-in", "port": port}]})
+                    elapsed = time.monotonic() - t0
+                    mock_run_test.assert_not_called()
+                    guard.assign_pid.assert_called_once_with(123456)
+                    self.assertLess(elapsed, 0.35)
+                xr._proc = None
+
+                # Fail fast when process exits immediately
+                dead_proc = MagicMock()
+                dead_proc.poll.return_value = 2
+                dead_proc.returncode = 2
+                dead_proc.pid = 999999
+                dead_proc.stdout = None
+                with (
+                    patch("src.xray_runner.kill_orphan_process_by_path", return_value=0),
+                    patch("src.xray_runner.subprocess.Popen", return_value=dead_proc),
+                    self.assertRaises(RuntimeError),
+                ):
+                    xr.start(fake_exe, {"inbounds": [{"tag": "http-in", "port": port + 1}]})
+            finally:
+                srv_sock.close()
+
+    def test_controller_watchdog_smart_reload_and_non_disruptive_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config.json"
+
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", lambda url: None),
+                patch.object(ctrl_mod, "set_antigravity_proxy", lambda *a, **kw: None),
+                patch.object(ctrl_mod, "get_local_ipv4", lambda: "192.168.1.50"),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.cfg.auto_select_strategy = False
+                ctrl.cfg.subscription_url = "https://example.org/sub"
+                ctrl.cfg.cached_vless_links = [SAMPLE_XHTTP]
+                ctrl.runtime = MagicMock()
+                ctrl.runtime.ensure_runtime.return_value = root
+                ctrl.runtime.xray_exe.return_value = root / "xray.exe"
+                ctrl.runtime.zapret_dir.return_value = root / "zapret"
+                ctrl.runtime.strategy_bat_path.return_value = root / "general (ALT11).bat"
+                ctrl.xray = MagicMock()
+                ctrl.xray.is_running.return_value = True
+                ctrl.xray.pid = None
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.is_running.return_value = True
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.port = 17810
+                ctrl.pac_server.pac_url = "http://127.0.0.1:17810/proxy.pac?v=1"
+                ctrl.pac_server.is_running.return_value = True
+
+                # 1) Smart reload: refresh with same VPS IP restarts Xray, does NOT restart Zapret
+                ctrl.enable()
+                self.assertEqual(ctrl.xray.start.call_count, 1)
+                self.assertEqual(ctrl.zapret.start.call_count, 1)
+
+                with patch.object(ctrl_mod, "fetch_subscription", return_value=[SAMPLE_GRPC]):
+                    ctrl.refresh_subscription("https://example.org/sub")
+                self.assertEqual(ctrl.xray.start.call_count, 2)
+                self.assertEqual(ctrl.zapret.start.call_count, 1)
+
+                # 2) Watchdog storm limit: crashes 4x within window -> restarts only WATCHDOG_MAX_RESTARTS (3)
+                ctrl.xray.is_running.return_value = False
+                for step in range(WATCHDOG_MAX_RESTARTS + 1):
+                    ctrl.run_maintenance_tick(now_mono=100.0 + step * 5.0, now_wall=1000.0 + step * 5.0)
+                self.assertEqual(ctrl.xray.start.call_count, 2 + WATCHDOG_MAX_RESTARTS)
+
+                ctrl.xray.is_running.return_value = True
+
+                # 3) Non-disruptive background sub sync + deferred idle hot-reload
+                ctrl._last_sub_sync_ts = 50.0
+                with patch.object(ctrl_mod, "fetch_subscription", return_value=[SAMPLE_XHTTP, SAMPLE_GRPC]):
+                    changed = ctrl._perform_background_subscription_sync("https://example.org/sub")
+                self.assertTrue(changed)
+                self.assertTrue(ctrl._pending_proxy_reload)
+                # Active connection is NOT interrupted immediately
+                self.assertEqual(ctrl.xray.start.call_count, 2 + WATCHDOG_MAX_RESTARTS)
+
+                # Busy traffic keeps pending reload deferred
+                with patch.object(
+                    ctrl,
+                    "get_telemetry_snapshot",
+                    return_value={"proxy_bps": SUB_IDLE_BPS_THRESHOLD + 50_000},
+                ):
+                    ctrl.run_maintenance_tick(now_mono=130.0, now_wall=1030.0)
+                    ctrl.run_maintenance_tick(now_mono=136.0, now_wall=1036.0)
+                self.assertTrue(ctrl._pending_proxy_reload)
+                self.assertEqual(ctrl.xray.start.call_count, 2 + WATCHDOG_MAX_RESTARTS)
+
+                # 2 idle ticks trigger seamless reload
+                with patch.object(ctrl, "get_telemetry_snapshot", return_value={"proxy_bps": 0}):
+                    ctrl.run_maintenance_tick(now_mono=142.0, now_wall=1042.0)
+                    self.assertTrue(ctrl._pending_proxy_reload)
+                    ctrl.run_maintenance_tick(now_mono=148.0, now_wall=1048.0)
+                self.assertFalse(ctrl._pending_proxy_reload)
+                self.assertEqual(ctrl.xray.start.call_count, 3 + WATCHDOG_MAX_RESTARTS)
+                ctrl.shutdown()
+
+    def test_youtube_ws_modes_taskbar_helpers_and_config(self) -> None:
+        self.assertEqual(normalize_youtube_ws_mode("WS-FAKE"), "ws-fake")
+        self.assertEqual(normalize_youtube_ws_mode("disabled"), "disabled")
+        self.assertEqual(normalize_youtube_ws_mode("unknown"), "ws-disorder")
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            cfg = AppConfig(youtube_ws_mode="ws-fake")
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertEqual(loaded.youtube_ws_mode, "ws-fake")
+
+        zdir = ZAPRET_DIR if ZAPRET_DIR.is_dir() else RUNTIME_DIR / "zapret"
+        bat = zdir / "general (ALT11).bat"
+        if bat.is_file():
+            args_off = parse_strategy_bat(bat, zdir, youtube_ws_mode="disabled")
+            self.assertFalse(any("GooglevideoWS" in a for a in args_off))
+            args_fake = parse_strategy_bat(bat, zdir, youtube_ws_mode="ws-fake")
+            self.assertTrue(any("GooglevideoWS" in a for a in args_fake))
+            self.assertIn("--blob=gz:0x00000000", args_fake)
+
+        set_app_user_model_id("ErgoProxy.App")
+        apply_hwnd_chrome(0)
+        apply_hwnd_chrome(1)
+        ensure_taskbar_tab(0)
+        if sys.platform == "win32":
+            import ctypes
+
+            self.assertIsNone(ctypes.windll.user32.SetWindowPos.argtypes)
+
+    def test_sustained_probe_dpi_stall_googlevideo_retry_and_stun(self) -> None:
+        import socket
+        import struct
+
+        class _ProbeHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/full":
+                    payload = b"X" * (40 * 1024)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path == "/stall":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100000")
+                    self.end_headers()
+                    self.wfile.write(b"Y" * (16 * 1024))
+                    self.wfile.flush()
+                    time.sleep(0.8)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            ok_full, st_full, _, _ = probe_https_target(
+                f"http://127.0.0.1:{srv.server_port}/full", timeout=1.5
+            )
+            self.assertTrue(ok_full)
+            self.assertEqual(st_full, "ok")
+
+            ok_stall, st_stall, _, _ = probe_https_target(
+                f"http://127.0.0.1:{srv.server_port}/stall", timeout=0.35
+            )
+            self.assertFalse(ok_stall)
+            self.assertEqual(st_stall, "dpi_stall")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Verify transparent 1x retry for googlevideo.com on wssize-retry RST
+        with patch(
+            "src.strategy_tester._probe_http_once",
+            side_effect=[
+                (False, "reset", 12.0, "rst"),
+                (True, "ok", 42.0, "HTTP/1.1 302 Found"),
+            ],
+        ) as m_probe:
+            ok_gv, st_gv, _, _ = probe_https_target(
+                "https://redirector.googlevideo.com/videoplayback", timeout=1.5
+            )
+            self.assertTrue(ok_gv)
+            self.assertEqual(st_gv, "ok")
+            self.assertEqual(m_probe.call_count, 2)
+
+        # Verify UDP STUN RFC 5389 Binding probe
+        udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp_sock.bind(("127.0.0.1", 0))
+        udp_port = udp_sock.getsockname()[1]
+
+        def _stun_server() -> None:
+            udp_sock.settimeout(2.0)
+            try:
+                data, addr = udp_sock.recvfrom(512)
+                if len(data) >= 20:
+                    resp = struct.pack("!HHI", 0x0101, 0, 0x2112A442) + data[8:20]
+                    udp_sock.sendto(resp, addr)
+            except OSError:
+                pass
+
+        t_stun = threading.Thread(target=_stun_server, daemon=True)
+        t_stun.start()
+        try:
+            ok_stun, st_stun, _, _ = probe_https_target(f"stun://127.0.0.1:{udp_port}", timeout=1.5)
+            self.assertTrue(ok_stun)
+            self.assertEqual(st_stun, "ok")
+        finally:
+            udp_sock.close()
+            t_stun.join(timeout=1.0)
 
 
 if __name__ == "__main__":
