@@ -218,11 +218,16 @@ class ErgoController:
                 return 0
 
             links = fetch_subscription(target)
+            server_ips = extract_server_ips(links)
+            # Validate links before overwriting working cached servers.
+            self._build_current_xray_config(links, server_ips=server_ips)
             self.cfg.cached_vless_links = links
             save_config(self.cfg)
 
             if self._enabled:
                 self._reload_active_proxy()
+            self._restart_history["xray"].clear()
+            self._watchdog_exhausted.discard("xray")
             return len(links)
 
     def _resolve_links_for_start(self, url_input: str | None = None) -> list[str]:
@@ -268,6 +273,8 @@ class ErgoController:
         if links:
             xray_cfg = self._build_current_xray_config(links, server_ips=server_ips)
             self.xray.start(self.runtime.xray_exe(), xray_cfg)
+            self._restart_history["xray"].clear()
+            self._watchdog_exhausted.discard("xray")
             self._update_pac_script(True, server_ips)
             set_windows_pac(self.pac_server.pac_url)
             self.cfg.dirty_proxy_set = True
@@ -1039,8 +1046,10 @@ class ErgoController:
                             try:
                                 xray_cfg = self._build_current_xray_config(links, server_ips=server_ips)
                                 self.xray.start(self.runtime.xray_exe(), xray_cfg)
+                                self._watchdog_exhausted.discard("xray")
                                 self._pending_proxy_reload = False
                                 self._idle_ticks = 0
+                                self._update_running_status_text(len(links))
                                 logger.warning(
                                     "Watchdog restarted xray.exe (%d/%d)",
                                     len(self._restart_history["xray"]),
@@ -1050,6 +1059,7 @@ class ErgoController:
                                 logger.warning("Watchdog Xray restart failed: %s", exc)
                         elif "xray" not in self._watchdog_exhausted:
                             self._watchdog_exhausted.add("xray")
+                            self._emit_status("busy", "Ошибка прокси (Xray) · проверьте подписку")
                             logger.error(
                                 "Watchdog stopped restarting xray.exe after %d failures in %ds",
                                 WATCHDOG_MAX_RESTARTS,

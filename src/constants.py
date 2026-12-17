@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "ErgoProxy"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 BUNDLE_VERSION = "1.2.0-z2.0.0-x26.10.31-w0.14.1"
 MUTEX_NAME = "Local\\ErgoProxy_SingleInstance_Mutex"
 AUTOSTART_TASK_NAME = "ErgoProxy Autostart"
@@ -155,11 +155,19 @@ DEFAULT_PROXY_DOMAINS = (
     "tdesktop.com",
     # Google OAuth & Antigravity web sign-in assets
     "accounts.google.com",
+    "apis.google.com",
+    "clients6.google.com",
+    "consent.google.com",
+    "ggpht.com",
     "gstatic.com",
     "googleusercontent.com",
     "gvt1.com",
     "gvt2.com",
+    "myaccount.google.com",
+    "ogs.google.com",
+    "pki.goog",
     "play.google.com",
+    "withgoogle.com",
 )
 
 # Russian/CIS domains and TLDs routed directly by Xray even if an app sends them to HTTP/SOCKS proxy.
@@ -217,11 +225,10 @@ ALWAYS_DIRECT_DOMAINS = (
     "googlevideo.com",
     "ytimg.com",
     "youtu.be",
-    "ggpht.com",
+    "yt3.ggpht.com",
     "youtubei.googleapis.com",
     "youtube.googleapis.com",
     "youtubeembeddedplayer.googleapis.com",
-    "jnn-pa.googleapis.com",
     "yt3.googleusercontent.com",
     "yt-video-upload.l.google.com",
     "wide-youtube.l.google.com",

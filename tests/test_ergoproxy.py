@@ -193,7 +193,8 @@ class SubscriptionAndXrayTests(unittest.TestCase):
                 )
                 if len(links) >= 2:
                     ping_cfg = cfg["burstObservatory"]["pingConfig"]
-                    self.assertEqual(ping_cfg["interval"], "30s")
+                    self.assertEqual(ping_cfg["interval"], "15s")
+                    self.assertEqual(ping_cfg["timeout"], "2s")
                     self.assertIn("generate_204", ping_cfg["destination"])
                 direct_domain_rules = [
                     r.get("domain", [])
@@ -224,6 +225,17 @@ class SubscriptionAndXrayTests(unittest.TestCase):
                 finally:
                     if os.path.exists(tmp.name):
                         os.unlink(tmp.name)
+
+    def test_unencrypted_public_vless_guard(self) -> None:
+        plaintext_public = "vless://11111111-2222-3333-4444-555555555555@93.184.216.34:80?type=tcp&security=none#Plain"
+        with self.assertRaises(ValueError):
+            build_xray_config([plaintext_public])
+
+        filtered = build_xray_config([plaintext_public, SAMPLE_GRPC])
+        vless_nodes = [o for o in filtered["outbounds"] if o.get("protocol") == "vless"]
+        self.assertEqual(len(vless_nodes), 1)
+        self.assertEqual(vless_nodes[0]["tag"], "node-0")
+        self.assertEqual(vless_nodes[0]["streamSettings"]["network"], "grpc")
 
 
 class ZapretParserTests(unittest.TestCase):
@@ -322,8 +334,13 @@ class PacAndConfigTests(unittest.TestCase):
             ("www.youtube.com", "DIRECT"),
             ("rr3---sn-abc.googlevideo.com", "DIRECT"),
             ("yt3.ggpht.com", "DIRECT"),
+            ("lh3.ggpht.com", "PROXY"),
             ("youtubei.googleapis.com", "DIRECT"),
-            ("jnn-pa.googleapis.com", "DIRECT"),
+            ("jnn-pa.googleapis.com", "PROXY"),
+            ("waa-pa.clients6.google.com", "PROXY"),
+            ("ogs.google.com", "PROXY"),
+            ("csp.withgoogle.com", "PROXY"),
+            ("apis.google.com", "PROXY"),
             ("youtube.googleapis.com", "DIRECT"),
             ("yt3.googleusercontent.com", "DIRECT"),
             ("youtube-nocookie.com", "DIRECT"),
@@ -1309,7 +1326,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
     def test_version_and_rotating_logging(self) -> None:
         import logging
 
-        self.assertEqual(APP_VERSION, "2.0.0")
+        self.assertEqual(APP_VERSION, "2.0.1")
         trim_working_set()
 
         with tempfile.TemporaryDirectory() as td:
@@ -1469,8 +1486,25 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
                 for step in range(WATCHDOG_MAX_RESTARTS + 1):
                     ctrl.run_maintenance_tick(now_mono=100.0 + step * 5.0, now_wall=1000.0 + step * 5.0)
                 self.assertEqual(ctrl.xray.start.call_count, 2 + WATCHDOG_MAX_RESTARTS)
+                self.assertEqual(ctrl.status_state, "busy")
+                self.assertIn("Ошибка прокси (Xray)", ctrl.status_text)
 
                 ctrl.xray.is_running.return_value = True
+                with patch.object(ctrl_mod, "fetch_subscription", return_value=[SAMPLE_GRPC]):
+                    ctrl.refresh_subscription("https://example.org/sub")
+                self.assertNotIn("xray", ctrl._watchdog_exhausted)
+                self.assertEqual(ctrl.status_state, "on")
+                self.assertIn("Работает", ctrl.status_text)
+
+                # Invalid subscription (only unencrypted public IP) keeps existing working servers
+                with patch.object(
+                    ctrl_mod,
+                    "fetch_subscription",
+                    return_value=["vless://11111111-2222-3333-4444-555555555555@93.184.216.34:80?type=tcp&security=none#Plain"],
+                ):
+                    with self.assertRaises(ValueError):
+                        ctrl.refresh_subscription("https://example.org/sub")
+                self.assertEqual(ctrl.cfg.cached_vless_links, [SAMPLE_GRPC])
 
                 # 3) Non-disruptive background sub sync + deferred idle hot-reload
                 ctrl._last_sub_sync_ts = 50.0
@@ -1479,7 +1513,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
                 self.assertTrue(changed)
                 self.assertTrue(ctrl._pending_proxy_reload)
                 # Active connection is NOT interrupted immediately
-                self.assertEqual(ctrl.xray.start.call_count, 2 + WATCHDOG_MAX_RESTARTS)
+                self.assertEqual(ctrl.xray.start.call_count, 3 + WATCHDOG_MAX_RESTARTS)
 
                 # Busy traffic keeps pending reload deferred
                 with patch.object(
@@ -1490,7 +1524,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
                     ctrl.run_maintenance_tick(now_mono=130.0, now_wall=1030.0)
                     ctrl.run_maintenance_tick(now_mono=136.0, now_wall=1036.0)
                 self.assertTrue(ctrl._pending_proxy_reload)
-                self.assertEqual(ctrl.xray.start.call_count, 2 + WATCHDOG_MAX_RESTARTS)
+                self.assertEqual(ctrl.xray.start.call_count, 3 + WATCHDOG_MAX_RESTARTS)
 
                 # 2 idle ticks trigger seamless reload
                 with patch.object(ctrl, "get_telemetry_snapshot", return_value={"proxy_bps": 0}):
@@ -1498,7 +1532,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
                     self.assertTrue(ctrl._pending_proxy_reload)
                     ctrl.run_maintenance_tick(now_mono=148.0, now_wall=1048.0)
                 self.assertFalse(ctrl._pending_proxy_reload)
-                self.assertEqual(ctrl.xray.start.call_count, 3 + WATCHDOG_MAX_RESTARTS)
+                self.assertEqual(ctrl.xray.start.call_count, 4 + WATCHDOG_MAX_RESTARTS)
                 ctrl.shutdown()
 
     def test_youtube_ws_modes_taskbar_helpers_and_config(self) -> None:

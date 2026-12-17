@@ -347,6 +347,30 @@ def summarize_vless_links(links: list[str]) -> list[dict[str, object]]:
     return summary
 
 
+def _is_unencrypted_public_vless(outbound: dict) -> bool:
+    """Return True if outbound is plaintext VLESS pointing to a public IP (rejected by Xray 26+)."""
+    if outbound.get("protocol") != "vless":
+        return False
+    stream = outbound.get("streamSettings") or {}
+    security = str(stream.get("security") or "none").lower().strip()
+    if security != "none":
+        return False
+    vnext = (outbound.get("settings") or {}).get("vnext") or []
+    if not vnext:
+        return False
+    server = vnext[0]
+    users = server.get("users") or []
+    encryption = str(users[0].get("encryption") or "none").lower().strip() if users else "none"
+    if encryption != "none":
+        return False
+    addr_raw = str(server.get("address") or "").strip()
+    try:
+        addr = ipaddress.ip_address(addr_raw)
+    except ValueError:
+        return False
+    return not (addr.is_private or addr.is_loopback or addr.is_link_local)
+
+
 def build_xray_config(
     links: list[str],
     socks_port: int = SOCKS_PORT,
@@ -359,7 +383,15 @@ def build_xray_config(
     if not links:
         raise ValueError("Список серверов пуст")
 
-    node_outbounds = [parse_vless_uri(link, tag=f"node-{i}") for i, link in enumerate(links)]
+    node_outbounds: list[dict] = []
+    for link in links:
+        ob = parse_vless_uri(link, tag="node-tmp")
+        if _is_unencrypted_public_vless(ob):
+            continue
+        ob["tag"] = f"node-{len(node_outbounds)}"
+        node_outbounds.append(ob)
+    if not node_outbounds:
+        raise ValueError("В подписке нет зашифрованных VLESS-серверов (TLS/REALITY)")
 
     inbounds: list[dict] = [
         {
@@ -469,9 +501,9 @@ def build_xray_config(
             "pingConfig": {
                 "destination": "http://cp.cloudflare.com/generate_204",
                 "connectivity": "",
-                "interval": "30s",
+                "interval": "15s",
                 "sampling": 2,
-                "timeout": "3s",
+                "timeout": "2s",
             },
         }
         cfg["routing"]["balancers"] = [

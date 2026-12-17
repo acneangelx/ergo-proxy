@@ -29,7 +29,7 @@
 
 | Куда идёт трафик | Сервисы |
 |---|---|
-| **Напрямую через встроенный Zapret** | YouTube, `googlevideo.com`, YouTube API/плеер (`youtubei.googleapis.com`, `jnn-pa.googleapis.com` и др.), Discord (включая голосовые каналы по UDP) |
+| **Напрямую через встроенный Zapret** | YouTube, `googlevideo.com`, YouTube API/плеер (`youtubei.googleapis.com`, `youtube.googleapis.com` и др.), Discord (включая голосовые каналы по UDP) |
 | **Напрямую (без прокси)** | Домены `.ru`, `.su`, `.рф`, `.by`, VK, Yandex, локальные сети, Radmin / EasyTier, игры, торренты, остальные сайты |
 | **Через ваш прокси (Xray VLESS)** | AI-платформы (ChatGPT, Claude, Gemini, Antigravity, Cursor, Perplexity, Grok), Google OAuth, Instagram, Spotify, SoundCloud (+ CDN `soundcloud.cloud`), TikTok, X (Twitter), Telegram Web и любые пользовательские домены |
 | **Через Xray Wintun TUN (опционально)** | Игровой трафик **CS2 / FACEIT** — точечно по `connect IP:port` или целиком, с обходом для FACEIT AC, YouTube, Discord и `.ru/.su/.by/.рф` |
@@ -57,7 +57,7 @@
 - **Быстрый и стабильный Xray-core 26.10.31:**
   - Поддержка URL-подписок `3x-ui` и прямых ссылок `vless://` (`REALITY`, `XHTTP`, `gRPC`, `RAW/TCP`, `WS`, `HTTPUpgrade`).
   - Локальные порты `SOCKS5 :17808`, `HTTP :17809` и локальный PAC-сервер `127.0.0.1:17810/proxy.pac`.
-  - При двух и более серверах автоматически работает балансировщик `leastPing` (`burstObservatory` каждые **30 с**).
+  - При двух и более серверах автоматически работает балансировщик `leastPing` (`burstObservatory` каждые **15 с**).
   - Тюнинг `sockopt` (`tcpKeepAlive`, `tcpNoDelay`), `sniffing.routeOnly`, `UseIPv4`, параллельный старт с быстрым TCP-поллингом, O(1) маршрутизация PAC и умный reload без разрыва Discord и YouTube.
 
 - **Добавление сервисов и доменов в 1 клик:**
