@@ -1328,7 +1328,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
     def test_version_and_rotating_logging(self) -> None:
         import logging
 
-        self.assertEqual(APP_VERSION, "2.1.1")
+        self.assertEqual(APP_VERSION, "2.1.2")
         trim_working_set()
 
         with tempfile.TemporaryDirectory() as td:
@@ -1944,6 +1944,27 @@ class AntigravityPatchTests(unittest.TestCase):
         self.assertEqual(find_stale_antigravity_processes(procs, 0.0), [])
         self.assertEqual(find_stale_antigravity_processes(procs, -5.0), [])
 
+    def test_launch_antigravity_uses_fresh_registry_env(self) -> None:
+        import src.antigravity_patch as ag
+
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "Antigravity.exe"
+            exe.write_bytes(b"MZ")
+            fresh_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "HTTP_PROXY": "http://127.0.0.1:17809",
+                "HTTPS_PROXY": "http://127.0.0.1:17809",
+                "NO_PROXY": "localhost,127.0.0.1",
+                "NODE_USE_ENV_PROXY": "1",
+            }
+            with (
+                patch.object(ag, "build_antigravity_launch_env", return_value=fresh_env) as m_env,
+                patch.object(ag.subprocess, "Popen") as m_popen,
+            ):
+                self.assertTrue(ag.launch_antigravity(exe))
+            m_env.assert_called_once_with()
+            self.assertIs(m_popen.call_args.kwargs.get("env"), fresh_env)
+
     def test_revert_all_restores_patched_targets(self) -> None:
         import src.antigravity_patch as ag
 
@@ -2394,6 +2415,134 @@ class AntigravityNetworkAndControllerTests(unittest.TestCase):
 
                 ctrl.shutdown()
 
+    def test_build_antigravity_launch_env_strips_stale_and_reads_registry(self) -> None:
+        import src.win_system as win_mod
+
+        base_env = {
+            "PATH": "C:\\Windows",
+            "HTTPS_PROXY": "http://old:1",
+            "http_proxy": "http://lower:1",
+            "NO_PROXY": "old",
+            "NODE_USE_ENV_PROXY": "0",
+            "AG_LS_PROXY": "stale",
+            "CUSTOM": "keep",
+        }
+        registry_env = {
+            "HTTP_PROXY": "http://127.0.0.1:17809",
+            "HTTPS_PROXY": "http://127.0.0.1:17809",
+            "NO_PROXY": "localhost,127.0.0.1",
+            "NODE_USE_ENV_PROXY": "1",
+        }
+        with patch.object(win_mod, "_read_user_env_values", return_value=registry_env):
+            env = win_mod.build_antigravity_launch_env(base_env)
+        self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:17809")
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:17809")
+        self.assertEqual(env["NO_PROXY"], "localhost,127.0.0.1")
+        self.assertEqual(env["NODE_USE_ENV_PROXY"], "1")
+        self.assertEqual(env["CUSTOM"], "keep")
+        self.assertNotIn("http_proxy", env)
+        self.assertNotIn("AG_LS_PROXY", env)
+
+        with patch.object(win_mod, "_read_user_env_values", return_value={}):
+            disabled_env = win_mod.build_antigravity_launch_env(base_env)
+        for name in (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+            "NODE_USE_ENV_PROXY",
+            "AG_LS_PROXY",
+        ):
+            self.assertNotIn(name, disabled_env)
+        self.assertEqual(disabled_env["CUSTOM"], "keep")
+
+    def test_set_antigravity_proxy_reports_changed_only_on_real_change(self) -> None:
+        import contextlib
+
+        import src.win_system as win_mod
+
+        values: dict[str, str] = {}
+
+        def fake_open(*args, **kwargs):
+            return contextlib.nullcontext(object())
+
+        def fake_query(key, name):
+            if name in values:
+                return values[name], win_mod.winreg.REG_SZ
+            raise FileNotFoundError(name)
+
+        def fake_set(key, name, reserved, kind, value):
+            values[name] = value
+
+        def fake_delete(key, name):
+            if name not in values:
+                raise FileNotFoundError(name)
+            del values[name]
+
+        with (
+            patch.object(win_mod.winreg, "OpenKey", fake_open),
+            patch.object(win_mod.winreg, "QueryValueEx", fake_query),
+            patch.object(win_mod.winreg, "SetValueEx", fake_set),
+            patch.object(win_mod.winreg, "DeleteValue", fake_delete),
+            patch.object(win_mod, "_broadcast_environment_change", lambda: None),
+            patch.object(win_mod.threading, "Thread"),
+        ):
+            self.assertTrue(
+                win_mod.set_antigravity_proxy(
+                    True,
+                    "http://127.0.0.1:17809",
+                    extra_no_proxy=["198.51.100.10"],
+                )
+            )
+            self.assertFalse(
+                win_mod.set_antigravity_proxy(
+                    True,
+                    "http://127.0.0.1:17809",
+                    extra_no_proxy=["198.51.100.10"],
+                )
+            )
+            self.assertEqual(values["HTTPS_PROXY"], "http://127.0.0.1:17809")
+            self.assertEqual(values["NODE_USE_ENV_PROXY"], "1")
+            self.assertIn("198.51.100.10", values["NO_PROXY"])
+            self.assertTrue(win_mod.set_antigravity_proxy(False))
+            self.assertFalse(win_mod.set_antigravity_proxy(False))
+            self.assertEqual(values, {})
+
+    def test_reload_keeps_antigravity_env_timestamp_and_marks_new_enable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.cfg.proxy_antigravity = True
+                ctrl.cfg.dirty_ag_proxy_set = True
+                ctrl.cfg.antigravity_env_updated_ts = 123.0
+                with patch.object(ctrl_mod, "set_antigravity_proxy", return_value=False) as m_env:
+                    ctrl._sync_antigravity_proxy_env(True, ["198.51.100.10"])
+                    self.assertEqual(ctrl.cfg.antigravity_env_updated_ts, 123.0)
+                    self.assertTrue(ctrl.cfg.dirty_ag_proxy_set)
+                    m_env.assert_called_once()
+                with patch.object(ctrl_mod, "set_antigravity_proxy", return_value=True):
+                    ctrl._sync_antigravity_proxy_env(True, ["198.51.100.11"])
+                self.assertEqual(ctrl.cfg.antigravity_env_updated_ts, 123.0)
+
+                ctrl.cfg.antigravity_env_updated_ts = 0.0
+                with patch.object(ctrl_mod, "set_antigravity_proxy", return_value=True):
+                    ctrl._sync_antigravity_proxy_env(True, ["198.51.100.10"])
+                self.assertGreater(ctrl.cfg.antigravity_env_updated_ts, 123.0)
+
+                with patch.object(ctrl_mod, "set_antigravity_proxy", return_value=True) as m_clear:
+                    ctrl._sync_antigravity_proxy_env(False)
+                    m_clear.assert_called_once_with(
+                        False,
+                        f"http://127.0.0.1:{ctrl_mod.HTTP_PORT}",
+                        extra_no_proxy=(),
+                    )
+                self.assertEqual(ctrl.cfg.antigravity_env_updated_ts, 0.0)
+                self.assertFalse(ctrl.cfg.dirty_ag_proxy_set)
+
     def test_webui_antigravity_controls_and_ui_api(self) -> None:
         web_dir = ROOT / "src" / "web_ui"
         index_html = (web_dir / "index.html").read_text(encoding="utf-8")
@@ -2525,6 +2674,32 @@ class PacStaleCleanupTests(unittest.TestCase):
                 ctrl.initialize()
                 m_pac.assert_called_once_with(None)
                 self.assertFalse(ctrl.cfg.dirty_proxy_set)
+
+    def test_controller_initialize_clears_leftover_antigravity_env_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            save_config(
+                AppConfig(dirty_ag_proxy_set=True, antigravity_env_updated_ts=999.0),
+                cfg_path,
+            )
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "has_stale_ergoproxy_pac", return_value=False),
+                patch.object(ctrl_mod, "set_windows_pac"),
+                patch.object(ctrl_mod, "set_antigravity_proxy") as m_ag,
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.runtime = MagicMock()
+                ctrl.runtime.list_strategies.return_value = []
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.is_running.return_value = True
+                ctrl._start_maintenance_thread = MagicMock()
+                ctrl._start_antigravity_thread = MagicMock()
+                ctrl.initialize()
+                m_ag.assert_called_once_with(False)
+                self.assertFalse(ctrl.cfg.dirty_ag_proxy_set)
+                self.assertEqual(ctrl.cfg.antigravity_env_updated_ts, 0.0)
 
 
 if __name__ == "__main__":

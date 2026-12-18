@@ -26,6 +26,7 @@ from .constants import (
     ANTIGRAVITY_RESCAN_INTERVAL_SEC,
     ANTIGRAVITY_STABILIZE_SEC,
 )
+from .win_system import build_antigravity_launch_env
 
 logger = logging.getLogger("ErgoProxy")
 
@@ -369,9 +370,14 @@ def launch_antigravity(exe_path: str | Path) -> bool:
     if not exe.is_file():
         return False
     try:
+        try:
+            env = build_antigravity_launch_env()
+        except Exception:
+            env = os.environ.copy()
         subprocess.Popen(
             [str(exe)],
             cwd=str(exe.parent),
+            env=env,
             close_fds=True,
             creationflags=_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP,
         )

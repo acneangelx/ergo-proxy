@@ -737,25 +737,82 @@ def _broadcast_environment_change() -> None:
         logger.warning("WM_SETTINGCHANGE broadcast failed: %s", exc)
 
 
+_AG_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_USE_ENV_PROXY")
+_AG_LEGACY_PROXY_ENV_VAR = "AG_LS_PROXY"
+
+
+def _read_user_env_values(names: Iterable[str]) -> dict[str, str]:
+    """Read selected REG_SZ/REG_EXPAND_SZ values from HKCU\\Environment."""
+    values: dict[str, str] = {}
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Environment",
+            0,
+            winreg.KEY_QUERY_VALUE,
+        ) as key:
+            for name in names:
+                try:
+                    value, kind = winreg.QueryValueEx(key, name)
+                except FileNotFoundError:
+                    continue
+                if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                    values[name] = str(value)
+    except OSError:
+        pass
+    return values
+
+
+def build_antigravity_launch_env(
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build child env from fresh HKCU proxy values instead of stale ErgoProxy env."""
+    env = os.environ.copy() if base_env is None else dict(base_env)
+    managed = {
+        name.casefold() for name in (*_AG_PROXY_ENV_VARS, _AG_LEGACY_PROXY_ENV_VAR)
+    }
+    for key in list(env.keys()):
+        if key.casefold() in managed:
+            env.pop(key, None)
+    env.update(_read_user_env_values(_AG_PROXY_ENV_VARS))
+    return env
+
+
 def set_antigravity_proxy(
     enabled: bool,
     proxy_url: str = f"http://127.0.0.1:{HTTP_PORT}",
     extra_no_proxy: Iterable[str] = (),
-) -> None:
-    """Set or remove Antigravity proxy env vars in HKCU\\Environment and notify Windows."""
-    managed_vars = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "NODE_USE_ENV_PROXY")
+) -> bool:
+    """Set or remove Antigravity proxy env vars in HKCU\\Environment and notify Windows.
+
+    Returns True when the managed environment values actually changed.
+    """
+    managed_vars = _AG_PROXY_ENV_VARS
     with winreg.OpenKey(
         winreg.HKEY_CURRENT_USER,
         r"Environment",
         0,
-        winreg.KEY_SET_VALUE,
+        winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE,
     ) as key:
+        old_values: dict[str, str] = {}
+        for var_name in managed_vars:
+            try:
+                old_value, _kind = winreg.QueryValueEx(key, var_name)
+            except FileNotFoundError:
+                continue
+            old_values[var_name] = str(old_value)
+
+        desired: dict[str, str] = {}
         if enabled:
             no_proxy_val = build_no_proxy_value(extra_no_proxy)
-            winreg.SetValueEx(key, "HTTP_PROXY", 0, winreg.REG_SZ, proxy_url)
-            winreg.SetValueEx(key, "HTTPS_PROXY", 0, winreg.REG_SZ, proxy_url)
-            winreg.SetValueEx(key, "NO_PROXY", 0, winreg.REG_SZ, no_proxy_val)
-            winreg.SetValueEx(key, "NODE_USE_ENV_PROXY", 0, winreg.REG_SZ, "1")
+            desired = {
+                "HTTP_PROXY": proxy_url,
+                "HTTPS_PROXY": proxy_url,
+                "NO_PROXY": no_proxy_val,
+                "NODE_USE_ENV_PROXY": "1",
+            }
+            for var_name, value in desired.items():
+                winreg.SetValueEx(key, var_name, 0, winreg.REG_SZ, value)
         else:
             for var_name in managed_vars:
                 try:
@@ -765,15 +822,17 @@ def set_antigravity_proxy(
 
         # Always clean legacy AI Unlocker variable so Antigravity does not inherit stale state.
         try:
-            winreg.DeleteValue(key, "AG_LS_PROXY")
+            winreg.DeleteValue(key, _AG_LEGACY_PROXY_ENV_VAR)
         except FileNotFoundError:
             pass
 
+    changed = old_values != desired
     threading.Thread(
         target=_broadcast_environment_change,
         name="ErgoEnvBroadcast",
         daemon=True,
     ).start()
+    return changed
 
 
 def current_executable_command() -> tuple[str, str]:

@@ -219,12 +219,13 @@ class ErgoController:
             self.cfg.dirty_proxy_set = False
             save_config(self.cfg)
 
-        if self.cfg.dirty_ag_proxy_set:
+        if self.cfg.dirty_ag_proxy_set or self.cfg.antigravity_env_updated_ts:
             try:
                 set_antigravity_proxy(False)
             except Exception as exc:
                 logger.warning("Crash recovery AG_LS_PROXY cleanup failed: %s", exc)
             self.cfg.dirty_ag_proxy_set = False
+            self.cfg.antigravity_env_updated_ts = 0.0
             save_config(self.cfg)
 
         self.runtime.ensure_runtime()
@@ -323,6 +324,27 @@ class ErgoController:
             kwargs["preferred_node_index"] = preferred
         return build_xray_config(links, **kwargs)
 
+    def _sync_antigravity_proxy_env(
+        self,
+        enabled: bool,
+        server_ips: list[str] | tuple[str, ...] = (),
+    ) -> None:
+        was_enabled = float(self.cfg.antigravity_env_updated_ts or 0.0) > 0.0
+        changed = set_antigravity_proxy(
+            enabled,
+            f"http://127.0.0.1:{HTTP_PORT}",
+            extra_no_proxy=server_ips,
+        )
+        self.cfg.dirty_ag_proxy_set = enabled
+        if enabled:
+            # Timestamp only marks when proxy env became available for new launches.
+            # Subscription reloads/toggles with unchanged proxy env must not mark an
+            # already-proxied Antigravity instance as stale.
+            if not was_enabled and (changed is None or bool(changed)):
+                self.cfg.antigravity_env_updated_ts = time.time()
+        else:
+            self.cfg.antigravity_env_updated_ts = 0.0
+
     def _reload_active_proxy(self) -> None:
         links = list(self.cfg.cached_vless_links)
         server_ips = extract_server_ips(links)
@@ -335,13 +357,7 @@ class ErgoController:
             set_windows_pac(self.pac_server.pac_url)
             self.cfg.dirty_proxy_set = True
             if self.cfg.proxy_antigravity:
-                set_antigravity_proxy(
-                    True,
-                    f"http://127.0.0.1:{HTTP_PORT}",
-                    extra_no_proxy=server_ips,
-                )
-                self.cfg.dirty_ag_proxy_set = True
-                self.cfg.antigravity_env_updated_ts = time.time()
+                self._sync_antigravity_proxy_env(True, server_ips)
         else:
             self._game_vpn_enabled = False
             self._game_vpn_routes = []
@@ -351,10 +367,8 @@ class ErgoController:
             self._update_pac_script(False, [])
             set_windows_pac(None)
             self.cfg.dirty_proxy_set = False
-            if self.cfg.dirty_ag_proxy_set:
-                set_antigravity_proxy(False)
-                self.cfg.dirty_ag_proxy_set = False
-                self.cfg.antigravity_env_updated_ts = 0.0
+            if self.cfg.dirty_ag_proxy_set or self.cfg.antigravity_env_updated_ts:
+                self._sync_antigravity_proxy_env(False)
         save_config(self.cfg)
 
         # Restart Zapret only when server IPs changed (avoids dropping Discord/YouTube on port/transport switch).
@@ -551,13 +565,7 @@ class ErgoController:
                     set_windows_pac(self.pac_server.pac_url)
                     self.cfg.dirty_proxy_set = True
                     if self.cfg.proxy_antigravity:
-                        set_antigravity_proxy(
-                            True,
-                            f"http://127.0.0.1:{HTTP_PORT}",
-                            extra_no_proxy=server_ips,
-                        )
-                        self.cfg.dirty_ag_proxy_set = True
-                        self.cfg.antigravity_env_updated_ts = time.time()
+                        self._sync_antigravity_proxy_env(True, server_ips)
                 else:
                     self.xray.stop()
                     self._update_pac_script(False, [])
@@ -605,7 +613,11 @@ class ErgoController:
             set_windows_pac(None)
         except Exception as exc:
             logger.warning("Failed to clear Windows PAC: %s", exc)
-        if self.cfg.dirty_ag_proxy_set or self.cfg.proxy_antigravity:
+        if (
+            self.cfg.dirty_ag_proxy_set
+            or self.cfg.proxy_antigravity
+            or self.cfg.antigravity_env_updated_ts
+        ):
             try:
                 set_antigravity_proxy(False)
             except Exception as exc:
@@ -852,18 +864,12 @@ class ErgoController:
             self.cfg.proxy_antigravity = enabled
             if self._enabled and self.cfg.cached_vless_links:
                 server_ips = extract_server_ips(self.cfg.cached_vless_links)
-                set_antigravity_proxy(
-                    enabled,
-                    f"http://127.0.0.1:{HTTP_PORT}",
-                    extra_no_proxy=server_ips,
-                )
-                self.cfg.dirty_ag_proxy_set = enabled
-                if enabled:
-                    self.cfg.antigravity_env_updated_ts = time.time()
-            elif not enabled and self.cfg.dirty_ag_proxy_set:
-                set_antigravity_proxy(False)
-                self.cfg.dirty_ag_proxy_set = False
-            if not enabled:
+                self._sync_antigravity_proxy_env(enabled, server_ips)
+            elif not enabled and (
+                self.cfg.dirty_ag_proxy_set or self.cfg.antigravity_env_updated_ts
+            ):
+                self._sync_antigravity_proxy_env(False)
+            elif not enabled:
                 self.cfg.antigravity_env_updated_ts = 0.0
             save_config(self.cfg)
 
