@@ -16,6 +16,9 @@
     autoSelectStrategy: true,
     autostart: false,
     proxyAntigravity: false,
+    antigravityUnlock: false,
+    antigravityProtect: false,
+    antigravity: null,
     customDomains: [],
     themeMode: "dark",
     effectiveTheme: "dark",
@@ -102,6 +105,11 @@
       "settings-tabs",
       "chk-autostart",
       "chk-ag",
+      "chk-ag-unlock",
+      "chk-ag-protect",
+      "ag-status-desc",
+      "ag-restart-btn",
+      "ag-rollback-btn",
       "tg-btn",
       "set-version-lbl",
       "set-update-btn",
@@ -642,6 +650,9 @@
     state.autoSelectStrategy = Boolean(data.auto_select_strategy);
     state.autostart = Boolean(data.autostart);
     state.proxyAntigravity = Boolean(data.proxy_antigravity);
+    state.antigravityUnlock = Boolean(data.antigravity_unlock);
+    state.antigravityProtect = Boolean(data.antigravity_protect);
+    state.antigravity = data.antigravity && typeof data.antigravity === "object" ? data.antigravity : null;
     state.customDomains = Array.isArray(data.custom_domains) ? data.custom_domains : [];
     state.themeMode = data.theme_mode || "dark";
     state.windowOpacity = Number(data.window_opacity) || 0.94;
@@ -658,7 +669,10 @@
     els["set-cs2-input"].value = data.game_vpn_targets || "";
     els["chk-autostart"].checked = state.autostart;
     els["chk-ag"].checked = state.proxyAntigravity;
+    els["chk-ag-unlock"].checked = state.antigravityUnlock;
+    els["chk-ag-protect"].checked = state.antigravityProtect;
     els["chk-autoselect"].checked = state.autoSelectStrategy;
+    renderAntigravityStatus();
 
     applyThemeVisual(data.effective_theme || "dark");
     syncSegmented(els["opacity-seg"], state.windowOpacity);
@@ -838,6 +852,21 @@
     });
   }
 
+  function renderAntigravityStatus() {
+    const desc = els["ag-status-desc"];
+    if (!desc) return;
+    const ag = state.antigravity;
+    if (!ag || typeof ag !== "object") {
+      desc.textContent = "Разблокировка входа и защита от ошибки 400 для Antigravity IDE.";
+      return;
+    }
+    const summary = String(ag.summary || ag.patch_summary || "").trim();
+    const warning = String(ag.warning || "").trim();
+    let text = summary || "Разблокировка и защита выключены";
+    if (warning) text += ` · Внимание: ${warning}`;
+    desc.textContent = text;
+  }
+
   /* ==================== Telemetry Polling ==================== */
   function startTelemetryLoop() {
     if (telemetryTimer !== null) return;
@@ -846,6 +875,10 @@
       const snap = await callApi("get_telemetry");
       if (!snap) return;
       updateSparkline(snap.proxy_bps || 0, snap.proxy_session_bytes || 0);
+      if (snap.antigravity && typeof snap.antigravity === "object") {
+        state.antigravity = snap.antigravity;
+        renderAntigravityStatus();
+      }
       if (snap.enabled !== state.enabled || snap.status_text !== state.statusText) {
         state.enabled = Boolean(snap.enabled);
         state.statusState = snap.status_state || "off";
@@ -1030,6 +1063,58 @@
           showToast("Antigravity включён. Если IDE уже открыта — перезапустите её один раз.");
         }
       }
+    });
+
+    els["chk-ag-unlock"].addEventListener("change", async (e) => {
+      const want = e.target.checked;
+      const res = await callApi("set_antigravity_unlock", want);
+      if (!res || !res.ok) {
+        e.target.checked = !want;
+        if (res && res.error) showToast(res.error);
+      } else {
+        state.antigravityUnlock = want;
+        if (want) {
+          showToast("Разблокировка Antigravity включена: патч применится автоматически.");
+        }
+      }
+    });
+
+    els["chk-ag-protect"].addEventListener("change", async (e) => {
+      const want = e.target.checked;
+      const res = await callApi("set_antigravity_protect", want);
+      if (!res || !res.ok) {
+        e.target.checked = !want;
+        if (res && res.error) showToast(res.error);
+      } else {
+        state.antigravityProtect = want;
+        if (want) {
+          showToast("Защита от ошибки 400 Antigravity включена.");
+        }
+      }
+    });
+
+    els["ag-restart-btn"].addEventListener("click", async () => {
+      els["ag-restart-btn"].disabled = true;
+      const res = await callApi("restart_antigravity");
+      els["ag-restart-btn"].disabled = false;
+      if (!res || !res.ok) {
+        if (res && res.error) showToast(res.error);
+      } else {
+        showToast("Antigravity перезапущена.");
+      }
+    });
+
+    els["ag-rollback-btn"].addEventListener("click", async () => {
+      els["ag-rollback-btn"].disabled = true;
+      const res = await callApi("revert_antigravity_patch");
+      els["ag-rollback-btn"].disabled = false;
+      if (!res || !res.ok) {
+        if (res && res.error) showToast(res.error);
+        return;
+      }
+      state.antigravityUnlock = false;
+      els["chk-ag-unlock"].checked = false;
+      showToast((res && res.summary) || "Патч Antigravity откачен.");
     });
 
     els["chk-autoselect"].addEventListener("change", async (e) => {

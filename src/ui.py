@@ -85,6 +85,12 @@ class ErgoWebApi:
     def get_initial_state(self) -> dict[str, Any]:
         ctrl = self._app.controller
         cfg = ctrl.cfg
+        ag_state: dict[str, Any]
+        try:
+            raw_ag = ctrl.get_antigravity_status()
+            ag_state = raw_ag if isinstance(raw_ag, dict) else {}
+        except Exception:
+            ag_state = {}
         return {
             "version": APP_VERSION,
             "enabled": ctrl.is_enabled,
@@ -101,6 +107,9 @@ class ErgoWebApi:
             "auto_select_strategy": cfg.auto_select_strategy,
             "autostart": cfg.autostart,
             "proxy_antigravity": cfg.proxy_antigravity,
+            "antigravity_unlock": bool(getattr(cfg, "antigravity_unlock", False)),
+            "antigravity_protect": bool(getattr(cfg, "antigravity_protect", False)),
+            "antigravity": ag_state,
             "game_vpn_targets": cfg.game_vpn_targets,
             "custom_domains": list(cfg.custom_domains),
             "theme_mode": cfg.theme_mode,
@@ -167,6 +176,41 @@ class ErgoWebApi:
     def set_proxy_antigravity(self, enabled: bool) -> dict[str, Any]:
         try:
             self._app.controller.set_proxy_antigravity(bool(enabled))
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def set_antigravity_unlock(self, enabled: bool) -> dict[str, Any]:
+        try:
+            self._app.controller.set_antigravity_unlock(bool(enabled))
+            return {"ok": True, "antigravity_unlock": bool(enabled)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def set_antigravity_protect(self, enabled: bool) -> dict[str, Any]:
+        try:
+            self._app.controller.set_antigravity_protect(bool(enabled))
+            return {"ok": True, "antigravity_protect": bool(enabled)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def restart_antigravity(self) -> dict[str, Any]:
+        try:
+            ok = self._app.controller.restart_antigravity()
+            if ok is False:
+                return {"ok": False, "error": "Не удалось найти или запустить Antigravity."}
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def revert_antigravity_patch(self) -> dict[str, Any]:
+        try:
+            res = self._app.controller.revert_antigravity_patch()
+            if isinstance(res, dict):
+                payload = dict(res)
+                payload.setdefault("ok", True)
+                json.dumps(payload)
+                return payload
             return {"ok": True}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

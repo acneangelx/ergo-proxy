@@ -11,6 +11,21 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
+from .antigravity_logs import (
+    ACCOUNT_CATEGORIES,
+    AntigravityLogMonitor,
+    REGION_CATEGORIES,
+    SUCCESS,
+    VALIDATION_CATEGORIES,
+    LogEvent,
+)
+from .antigravity_patch import (
+    AntigravityPatcher,
+    PatchOutcome,
+    find_stale_antigravity_processes,
+    list_antigravity_processes,
+    restart_antigravity_app,
+)
 from .config import (
     AppConfig,
     clamp_window_opacity,
@@ -22,6 +37,7 @@ from .config import (
     save_config,
 )
 from .constants import (
+    ANTIGRAVITY_POLL_INTERVAL_SEC,
     HTTP_PORT,
     LOG_BACKUP_COUNT,
     LOG_MAX_BYTES,
@@ -49,7 +65,12 @@ from .strategy_tester import (
     select_fast_strategies,
     summarize_strategy_result,
 )
-from .subscription import build_xray_config, extract_server_ips, fetch_subscription
+from .subscription import (
+    build_xray_config,
+    extract_server_ips,
+    fetch_subscription,
+    summarize_vless_links,
+)
 from .win_system import (
     ProcessJobGuard,
     get_local_ipv4,
@@ -64,6 +85,9 @@ from .xray_runner import XrayRunner
 from .zapret_runner import ZapretRunner
 
 logger = logging.getLogger("ErgoProxy")
+
+_AG_RESTART_RATE_LIMIT_SEC = 20.0
+_AG_FAILOVER_RATE_LIMIT_SEC = 15.0
 
 
 def setup_logging(log_path: Path = LOG_PATH) -> None:
@@ -127,6 +151,19 @@ class ErgoController:
         self._pending_proxy_reload = False
         self._idle_ticks = 0
 
+        self.antigravity_patcher = AntigravityPatcher()
+        self.antigravity_log_monitor = AntigravityLogMonitor()
+        self._ag_poll_lock = threading.Lock()
+        self._antigravity_stop = threading.Event()
+        self._antigravity_thread: threading.Thread | None = None
+        self._antigravity_failover_index: int | None = None
+        self._ag_last_failover_node = ""
+        self._ag_last_restart_ts = 0.0
+        self._ag_last_failover_ts = 0.0
+        self._ag_warning = ""
+        self._ag_stale_pids: list[int] = []
+        self._ag_last_outcomes: dict[str, str] = {}
+
         self._telemetry_lock = threading.Lock()
         self._last_xray_pid: int | None = None
         self._last_io_bytes = 0
@@ -188,6 +225,7 @@ class ErgoController:
             self.pac_server.set_script(generate_pac_script(proxy_enabled=False))
             self.pac_server.start()
         self._start_maintenance_thread()
+        self._start_antigravity_thread()
         return self.runtime.list_strategies()
 
     def _update_pac_script(self, proxy_active: bool, server_ips: list[str]) -> None:
@@ -212,6 +250,8 @@ class ErgoController:
             self._idle_ticks = 0
             if not target:
                 self.cfg.cached_vless_links = []
+                self._antigravity_failover_index = None
+                self._ag_last_failover_node = ""
                 save_config(self.cfg)
                 if self._enabled:
                     self._reload_active_proxy()
@@ -222,6 +262,8 @@ class ErgoController:
             # Validate links before overwriting working cached servers.
             self._build_current_xray_config(links, server_ips=server_ips)
             self.cfg.cached_vless_links = links
+            self._antigravity_failover_index = None
+            self._ag_last_failover_node = ""
             save_config(self.cfg)
 
             if self._enabled:
@@ -258,14 +300,21 @@ class ErgoController:
     def _build_current_xray_config(
         self, links: list[str], server_ips: list[str] | None = None
     ) -> dict:
-        return build_xray_config(
-            links,
-            socks_port=SOCKS_PORT,
-            http_port=HTTP_PORT,
-            tun_enabled=self._game_vpn_enabled,
-            tun_routes=self._game_vpn_routes if self._game_vpn_routes else None,
-            server_ips=server_ips,
-        )
+        preferred = self._antigravity_failover_index
+        if preferred is not None and (preferred < 0 or preferred >= len(links)):
+            self._antigravity_failover_index = None
+            self._ag_last_failover_node = ""
+            preferred = None
+        kwargs: dict = {
+            "socks_port": SOCKS_PORT,
+            "http_port": HTTP_PORT,
+            "tun_enabled": self._game_vpn_enabled,
+            "tun_routes": self._game_vpn_routes if self._game_vpn_routes else None,
+            "server_ips": server_ips,
+        }
+        if preferred is not None:
+            kwargs["preferred_node_index"] = preferred
+        return build_xray_config(links, **kwargs)
 
     def _reload_active_proxy(self) -> None:
         links = list(self.cfg.cached_vless_links)
@@ -285,9 +334,12 @@ class ErgoController:
                     extra_no_proxy=server_ips,
                 )
                 self.cfg.dirty_ag_proxy_set = True
+                self.cfg.antigravity_env_updated_ts = time.time()
         else:
             self._game_vpn_enabled = False
             self._game_vpn_routes = []
+            self._antigravity_failover_index = None
+            self._ag_last_failover_node = ""
             self.xray.stop()
             self._update_pac_script(False, [])
             set_windows_pac(None)
@@ -295,6 +347,7 @@ class ErgoController:
             if self.cfg.dirty_ag_proxy_set:
                 set_antigravity_proxy(False)
                 self.cfg.dirty_ag_proxy_set = False
+                self.cfg.antigravity_env_updated_ts = 0.0
         save_config(self.cfg)
 
         # Restart Zapret only when server IPs changed (avoids dropping Discord/YouTube on port/transport switch).
@@ -497,6 +550,7 @@ class ErgoController:
                             extra_no_proxy=server_ips,
                         )
                         self.cfg.dirty_ag_proxy_set = True
+                        self.cfg.antigravity_env_updated_ts = time.time()
                 else:
                     self.xray.stop()
                     self._update_pac_script(False, [])
@@ -549,8 +603,11 @@ class ErgoController:
                 set_antigravity_proxy(False)
             except Exception as exc:
                 logger.warning("Failed to clear Antigravity proxy env: %s", exc)
+            self.cfg.antigravity_env_updated_ts = 0.0
         self.cfg.dirty_proxy_set = False
         self.cfg.dirty_ag_proxy_set = False
+        self._antigravity_failover_index = None
+        self._ag_last_failover_node = ""
         save_config(self.cfg)
         self._enabled = False
 
@@ -564,6 +621,7 @@ class ErgoController:
         """Full cleanup before exiting the process (idempotent and non-blocking on cancel)."""
         self._shut_down = True
         self._maintenance_stop.set()
+        self._antigravity_stop.set()
         cancel = self._benchmark_cancel
         if cancel is not None:
             cancel.set()
@@ -793,9 +851,13 @@ class ErgoController:
                     extra_no_proxy=server_ips,
                 )
                 self.cfg.dirty_ag_proxy_set = enabled
+                if enabled:
+                    self.cfg.antigravity_env_updated_ts = time.time()
             elif not enabled and self.cfg.dirty_ag_proxy_set:
                 set_antigravity_proxy(False)
                 self.cfg.dirty_ag_proxy_set = False
+            if not enabled:
+                self.cfg.antigravity_env_updated_ts = 0.0
             save_config(self.cfg)
 
     def set_autostart(self, enabled: bool) -> None:
@@ -841,8 +903,332 @@ class ErgoController:
         """Open Explorer highlighting the ErgoProxy log file."""
         open_logs_folder(LOG_PATH)
 
+    # ==================== Antigravity unlock & error-400 protection ====================
+
+    def _start_antigravity_thread(self) -> None:
+        if self._shut_down:
+            return
+        if self._antigravity_thread is not None and self._antigravity_thread.is_alive():
+            return
+        self._antigravity_stop.clear()
+        self._antigravity_thread = threading.Thread(
+            target=self._antigravity_loop,
+            name="ErgoAntigravity",
+            daemon=True,
+        )
+        self._antigravity_thread.start()
+
+    def _antigravity_loop(self) -> None:
+        while not self._antigravity_stop.wait(ANTIGRAVITY_POLL_INTERVAL_SEC):
+            if self._shut_down:
+                break
+            try:
+                self.run_antigravity_tick()
+            except Exception as exc:
+                logger.debug("Antigravity tick failed: %s", exc)
+
+    def _record_patch_events(self, events: list) -> None:
+        for ev in events:
+            key = str(ev.path)
+            outcome = ev.outcome.value if isinstance(ev.outcome, PatchOutcome) else str(ev.outcome)
+            prev = self._ag_last_outcomes.get(key)
+            if prev == outcome:
+                continue
+            self._ag_last_outcomes[key] = outcome
+            if outcome in (PatchOutcome.PATCHED.value, PatchOutcome.REPATCHED.value):
+                logger.info("Antigravity patch: %s — %s", ev.path, ev.outcome.value)
+            elif outcome == PatchOutcome.FAILED.value:
+                logger.warning("Antigravity patch failed: %s — %s", ev.path, ev.message)
+            elif outcome == PatchOutcome.SIGNATURE_MISSING.value:
+                logger.info("Antigravity signature missing: %s (file untouched)", ev.path)
+            elif outcome == PatchOutcome.DEFERRED.value and prev is None:
+                logger.info("Antigravity patch deferred: %s — %s", ev.path, ev.message)
+
+    def _refresh_stale_processes(self, env_ts: float) -> list[int]:
+        if env_ts <= 0:
+            self._ag_stale_pids = []
+            return []
+        try:
+            procs = list_antigravity_processes()
+            stale = find_stale_antigravity_processes(procs, env_ts)
+        except Exception as exc:
+            logger.debug("Antigravity stale process check failed: %s", exc)
+            return []
+        pids = [p.pid for p in stale]
+        self._ag_stale_pids = pids
+        return pids
+
+    def run_antigravity_tick(self) -> None:
+        """Single background pass: watchdog patch + LS log diagnostics + stale check."""
+        if self._shut_down:
+            return
+        with self._ag_poll_lock:
+            with self._lock:
+                unlock = bool(self.cfg.antigravity_unlock)
+                protect = bool(self.cfg.antigravity_protect)
+                env_ts = float(self.cfg.antigravity_env_updated_ts or 0.0)
+            if not unlock and not protect:
+                return
+            if unlock:
+                try:
+                    events = self.antigravity_patcher.poll_once(allow_restart=True)
+                except Exception as exc:
+                    logger.warning("Antigravity patch poll failed: %s", exc)
+                    events = []
+                self._record_patch_events(events)
+            if protect:
+                self._refresh_stale_processes(env_ts)
+                try:
+                    log_events = self.antigravity_log_monitor.poll()
+                except Exception as exc:
+                    logger.debug("Antigravity log poll failed: %s", exc)
+                    log_events = []
+                for event in log_events:
+                    try:
+                        self._handle_antigravity_event(event)
+                    except Exception as exc:
+                        logger.debug("Antigravity event handling failed: %s", exc)
+
+    def _handle_antigravity_event(self, event: LogEvent) -> None:
+        category = event.category
+        if category in REGION_CATEGORIES:
+            self._handle_antigravity_region_error(event)
+            return
+        if category in ACCOUNT_CATEGORIES:
+            with self._lock:
+                self._ag_warning = (
+                    "Google сообщает, что аккаунт не подходит для Antigravity "
+                    "(это не региональная ошибка)."
+                )
+            return
+        if category in VALIDATION_CATEGORIES:
+            with self._lock:
+                self._ag_warning = (
+                    "Google требует подтвердить вход (VALIDATION_REQUIRED). "
+                    "Откройте Antigravity и войдите в аккаунт."
+                )
+            return
+        if category == SUCCESS:
+            with self._lock:
+                self._ag_warning = ""
+
+    def _handle_antigravity_region_error(self, event: LogEvent) -> None:
+        now = time.monotonic()
+        need_restart = False
+        failover_idx: int | None = None
+        with self._lock:
+            if not self.cfg.antigravity_protect:
+                return
+            if not self.cfg.proxy_antigravity:
+                self._ag_warning = (
+                    "Ошибка региона Antigravity: включите «Проксировать Antigravity» "
+                    "и перезапустите Antigravity."
+                )
+                return
+            links = list(self.cfg.cached_vless_links)
+            env_ts = float(self.cfg.antigravity_env_updated_ts or 0.0)
+            stale: list = []
+            if env_ts > 0:
+                try:
+                    stale = find_stale_antigravity_processes(
+                        list_antigravity_processes(), env_ts
+                    )
+                except Exception as exc:
+                    logger.debug("Antigravity stale check failed: %s", exc)
+            if stale:
+                if (now - self._ag_last_restart_ts) < _AG_RESTART_RATE_LIMIT_SEC:
+                    return
+                self._ag_last_restart_ts = now
+                self._ag_warning = (
+                    "Antigravity запущена до применения прокси — перезапуск для применения настроек."
+                )
+                need_restart = True
+            elif not self._enabled or not links:
+                self._ag_warning = (
+                    "Ошибка региона Antigravity: включите ErgoProxy с подпиской, "
+                    "затем перезапустите Antigravity."
+                )
+                return
+            elif len(links) >= 2:
+                if (now - self._ag_last_failover_ts) < _AG_FAILOVER_RATE_LIMIT_SEC:
+                    return
+                self._ag_last_failover_ts = now
+                current = self._antigravity_failover_index
+                if current is None:
+                    new_idx = 1 % len(links)
+                else:
+                    new_idx = (current + 1) % len(links)
+                self._antigravity_failover_index = new_idx
+                node_name = f"#{new_idx + 1}"
+                try:
+                    summaries = summarize_vless_links(links)
+                    if 0 <= new_idx < len(summaries):
+                        node_name = str(summaries[new_idx].get("name") or node_name)
+                except Exception:
+                    pass
+                self._ag_last_failover_node = node_name
+                self._ag_warning = (
+                    f"Ошибка региона Antigravity: переключён узел Xray на {node_name}."
+                )
+                failover_idx = new_idx
+            else:
+                self._ag_warning = (
+                    "Ошибка региона Antigravity: проверьте регион VPS "
+                    "(нужен поддерживаемый регион) или перезапустите Antigravity."
+                )
+                return
+
+        if need_restart:
+            logger.warning("Antigravity region error with stale env process: restarting app")
+            try:
+                restart_antigravity_app()
+            except Exception as exc:
+                logger.warning("Antigravity restart failed: %s", exc)
+            return
+
+        if failover_idx is not None:
+            logger.warning(
+                "Antigravity region error: switching Xray node to index %d (%s)",
+                failover_idx,
+                self._ag_last_failover_node,
+            )
+            try:
+                with self._lock:
+                    links = list(self.cfg.cached_vless_links)
+                    if not links:
+                        return
+                    server_ips = extract_server_ips(links)
+                    xray_cfg = self._build_current_xray_config(links, server_ips=server_ips)
+                    self.xray.start(self.runtime.xray_exe(), xray_cfg)
+                    self._restart_history["xray"].clear()
+                    self._watchdog_exhausted.discard("xray")
+                    self._pending_proxy_reload = False
+                    self._idle_ticks = 0
+            except Exception as exc:
+                logger.warning("Antigravity Xray failover failed: %s", exc)
+                with self._lock:
+                    self._ag_warning = f"Не удалось переключить узел Xray: {exc}"
+
+    def set_antigravity_unlock(self, enabled: bool) -> bool:
+        with self._lock:
+            self.cfg.antigravity_unlock = bool(enabled)
+            save_config(self.cfg)
+            return self.cfg.antigravity_unlock
+
+    def set_antigravity_protect(self, enabled: bool) -> bool:
+        with self._lock:
+            self.cfg.antigravity_protect = bool(enabled)
+            if not enabled:
+                self._ag_warning = ""
+            save_config(self.cfg)
+            return self.cfg.antigravity_protect
+
+    def restart_antigravity(self) -> bool:
+        """Close the whole Antigravity app and launch it again."""
+        try:
+            ok = bool(restart_antigravity_app())
+        except Exception as exc:
+            logger.warning("Antigravity restart failed: %s", exc)
+            return False
+        if ok:
+            with self._lock:
+                self._ag_warning = ""
+        return ok
+
+    def revert_antigravity_patch(self) -> dict:
+        """Disable auto-patch and restore original Antigravity binaries from backups."""
+        with self._lock:
+            self.cfg.antigravity_unlock = False
+            save_config(self.cfg)
+        try:
+            events = self.antigravity_patcher.revert_all(allow_restart=True)
+        except Exception as exc:
+            logger.warning("Antigravity rollback failed: %s", exc)
+            return {"ok": False, "error": str(exc), "events": []}
+        event_dicts = [ev.to_dict() for ev in events]
+        restored = sum(
+            1
+            for ev in events
+            if ev.outcome.value in ("restored", "already_original")
+        )
+        if not events:
+            summary = "Резервные копии Antigravity не найдены"
+        elif restored:
+            summary = f"Восстановлено оригиналов: {restored}"
+        else:
+            summary = "Оригиналы не изменены (файлы обновлены или копий нет)"
+        return {"ok": True, "events": event_dicts, "restored": restored, "summary": summary}
+
+    def get_antigravity_status(self) -> dict:
+        with self._lock:
+            unlock = bool(self.cfg.antigravity_unlock)
+            protect = bool(self.cfg.antigravity_protect)
+            proxy_ag = bool(self.cfg.proxy_antigravity)
+            env_ts = float(self.cfg.antigravity_env_updated_ts or 0.0)
+            warning = self._ag_warning
+            failover_index = self._antigravity_failover_index
+            failover_name = self._ag_last_failover_node
+
+        if unlock:
+            if not self.antigravity_patcher.has_targets():
+                try:
+                    self.antigravity_patcher.refresh_statuses()
+                except Exception as exc:
+                    logger.debug("Antigravity status scan failed: %s", exc)
+            patch_snap = self.antigravity_patcher.snapshot()
+            patch_summary = patch_snap.get("summary", "")
+        elif self.antigravity_patcher.has_targets():
+            patch_snap = self.antigravity_patcher.snapshot()
+            patch_summary = patch_snap.get("summary", "")
+        else:
+            patch_snap = {
+                "targets": [],
+                "summary": "Разблокировка выключена",
+                "scanned": False,
+            }
+            patch_summary = "Разблокировка выключена"
+
+        diag_snap = self.antigravity_log_monitor.snapshot()
+        stale_pids: list[int] = []
+        if protect and env_ts > 0:
+            stale_pids = self._refresh_stale_processes(env_ts)
+        if not warning and protect:
+            if not proxy_ag:
+                warning = "Для защиты от ошибки 400 включите «Проксировать Antigravity»."
+            elif stale_pids:
+                warning = (
+                    "Antigravity запущена до применения прокси — "
+                    "перезапустите её кнопкой «Перезапустить Antigravity»."
+                )
+
+        parts: list[str] = []
+        if unlock:
+            parts.append(patch_summary)
+        if protect:
+            parts.append(diag_snap.get("status_text", ""))
+        summary = " · ".join(p for p in parts if p) or "Разблокировка и защита выключены"
+        return {
+            "unlock": unlock,
+            "protect": protect,
+            "proxy_antigravity": proxy_ag,
+            "patch": patch_snap,
+            "targets": patch_snap.get("targets", []),
+            "patch_summary": patch_summary,
+            "diagnostics": diag_snap,
+            "log_state": diag_snap.get("state", "idle"),
+            "log_status_text": diag_snap.get("status_text", ""),
+            "stale_pids": stale_pids,
+            "failover_node": failover_index,
+            "failover_node_index": failover_index,
+            "failover_node_name": failover_name,
+            "env_updated_ts": env_ts,
+            "warning": warning,
+            "summary": summary,
+        }
+
     def get_telemetry_snapshot(self) -> dict:
         """Return live route status and Xray socket throughput snapshot for the UI."""
+        antigravity_status = self.get_antigravity_status()
         with self._telemetry_lock:
             enabled = self._enabled
             status_state = self._status_state
@@ -898,6 +1284,7 @@ class ErgoController:
                 "strategy": strategy,
                 "proxy_bps": bps,
                 "proxy_session_bytes": total_bytes,
+                "antigravity": antigravity_status,
             }
 
     def connect_telegram(self) -> None:
@@ -952,6 +1339,8 @@ class ErgoController:
             if new_links == self.cfg.cached_vless_links:
                 return False
             self.cfg.cached_vless_links = list(new_links)
+            self._antigravity_failover_index = None
+            self._ag_last_failover_node = ""
             save_config(self.cfg)
             logger.info("Background subscription updated (%d server(s) cached)", len(new_links))
             if self._enabled:

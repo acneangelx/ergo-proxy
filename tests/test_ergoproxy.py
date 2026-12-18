@@ -1326,7 +1326,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
     def test_version_and_rotating_logging(self) -> None:
         import logging
 
-        self.assertEqual(APP_VERSION, "2.0.1")
+        self.assertEqual(APP_VERSION, "2.1.0")
         trim_working_set()
 
         with tempfile.TemporaryDirectory() as td:
@@ -1649,6 +1649,820 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
         finally:
             udp_sock.close()
             t_stun.join(timeout=1.0)
+
+
+class AntigravityPatchTests(unittest.TestCase):
+    def test_discover_targets_layout_and_ignores_temp_files(self) -> None:
+        import src.antigravity_patch as ag
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "Programs" / "Antigravity"
+            (root / "resources" / "bin").mkdir(parents=True)
+            ext_bin = root / "resources" / "app" / "extensions" / "antigravity" / "bin"
+            ext_bin.mkdir(parents=True)
+            home = base / "home"
+            gemini_bin = home / ".gemini" / "bin"
+            gemini_bin.mkdir(parents=True)
+
+            files = {
+                "agy": root / "agy.exe",
+                "ls": root / "resources" / "bin" / "language_server.exe",
+                "ext1": ext_bin / "language_server_windows_x64.exe",
+                "ext2": ext_bin / "language_server.exe",
+                "gemini_agy": gemini_bin / "agy",
+            }
+            for path in files.values():
+                path.write_bytes(b"ineligible")
+
+            # Uderwriting temp/backup files must never be treated as patch targets.
+            (root / "resources" / "bin" / "language_server.exe.123.agtmp").write_bytes(b"ineligible")
+            (root / "resources" / "bin" / "language_server.exe.bak").write_bytes(b"ineligible")
+            (root / "resources" / "bin" / "language_server.json").write_bytes(b"ineligible")
+            (root / "resources" / "bin" / "agy-desktop-helper.exe").write_bytes(b"ineligible")
+
+            found = ag.discover_targets(roots=[root], home=home)
+            self.assertEqual(
+                {ag._path_key(p) for p in found},
+                {ag._path_key(p) for p in files.values()},
+            )
+
+            extra = base / "extra_app"
+            extra.mkdir()
+            extra_ls = extra / "language_server_custom.exe"
+            extra_agy = extra / "agy.exe"
+            extra_ls.write_bytes(b"ineligible")
+            extra_agy.write_bytes(b"ineligible")
+            found_extra = ag.discover_targets(
+                roots=[root],
+                home=home,
+                extra_roots=[extra],
+            )
+            self.assertIn(extra_ls, found_extra)
+            self.assertIn(extra_agy, found_extra)
+
+    def test_patch_backup_states_revert_and_modified_update_skip(self) -> None:
+        import src.antigravity_patch as ag
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            backup_dir = base / "backups"
+            target = base / "language_server.exe"
+            original = b"HEAD ineligible middle ineligible TAIL"
+            target.write_bytes(original)
+
+            st = ag.inspect_target(target, backup_dir=backup_dir)
+            self.assertEqual(st.state, ag.PatchState.UNPATCHED)
+            self.assertEqual(st.original_count, 2)
+            self.assertEqual(st.patched_count, 0)
+
+            ev = ag.patch_target(target, backup_dir=backup_dir)
+            self.assertEqual(ev.outcome, ag.PatchOutcome.PATCHED)
+            patched_bytes = target.read_bytes()
+            self.assertEqual(patched_bytes, original.replace(b"ineligible", b"inexigible"))
+            self.assertEqual(len(patched_bytes), len(original))
+
+            st2 = ag.inspect_target(target, backup_dir=backup_dir)
+            self.assertEqual(st2.state, ag.PatchState.PATCHED)
+            self.assertEqual(st2.original_count, 0)
+            self.assertEqual(st2.patched_count, 2)
+            self.assertTrue(Path(st2.backup_path).is_file())
+
+            backup_file, meta_file = ag._backup_paths(target, backup_dir)
+            self.assertEqual(backup_file.read_bytes(), original)
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["original_sha256"], hashlib.sha256(original).hexdigest())
+            self.assertEqual(meta["patched_sha256"], hashlib.sha256(patched_bytes).hexdigest())
+            self.assertEqual(list(base.glob("*.agtmp")), [])
+
+            ev_again = ag.patch_target(target, backup_dir=backup_dir)
+            self.assertEqual(ev_again.outcome, ag.PatchOutcome.ALREADY_PATCHED)
+
+            # Signature missing: never modified, never backed up.
+            sig_file = base / "no_sig.bin"
+            sig_data = b"nothing interesting here"
+            sig_file.write_bytes(sig_data)
+            sig_stat = sig_file.stat()
+            self.assertEqual(ag.inspect_target(sig_file, backup_dir).state, ag.PatchState.SIGNATURE_MISSING)
+            sig_ev = ag.patch_target(sig_file, backup_dir=backup_dir)
+            self.assertEqual(sig_ev.outcome, ag.PatchOutcome.SIGNATURE_MISSING)
+            self.assertEqual(sig_file.read_bytes(), sig_data)
+            self.assertEqual(sig_file.stat().st_mtime_ns, sig_stat.st_mtime_ns)
+            sig_backup, _ = ag._backup_paths(sig_file, backup_dir)
+            self.assertFalse(sig_backup.exists())
+
+            # Revert restores original bytes.
+            rv = ag.revert_target(target, backup_dir=backup_dir)
+            self.assertEqual(rv.outcome, ag.RevertOutcome.RESTORED)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(ag.revert_target(target, backup_dir).outcome, ag.RevertOutcome.ALREADY_ORIGINAL)
+
+            # Patch -> simulate app update (new unpatched version) -> revert must skip it,
+            # then watchdog repatch refreshes backup for the new version.
+            ag.patch_target(target, backup_dir=backup_dir)
+            new_original = b"NEW_VERSION ineligible only-one"
+            target.write_bytes(new_original)
+            rv_skip = ag.revert_target(target, backup_dir=backup_dir)
+            self.assertEqual(rv_skip.outcome, ag.RevertOutcome.SKIPPED_MODIFIED)
+            self.assertEqual(target.read_bytes(), new_original)
+
+            ev_new = ag.patch_target(target, backup_dir=backup_dir)
+            self.assertEqual(ev_new.outcome, ag.PatchOutcome.REPATCHED)
+            self.assertEqual(target.read_bytes(), new_original.replace(b"ineligible", b"inexigible"))
+            self.assertEqual(backup_file.read_bytes(), new_original)
+
+    def test_streaming_patch_handles_pattern_across_chunk_boundary(self) -> None:
+        import src.antigravity_patch as ag
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            target = base / "language_server.exe"
+            prefix = b"A" * (ag.CHUNK_SIZE - 5)
+            original = prefix + b"ineligible" + b"B" * 32 + b"ineligible"
+            target.write_bytes(original)
+            ev = ag.patch_target(target, backup_dir=base / "backups")
+            self.assertEqual(ev.outcome, ag.PatchOutcome.PATCHED)
+            expected = (prefix + b"inexigible" + b"B" * 32 + b"inexigible")
+            self.assertEqual(target.read_bytes(), expected)
+            self.assertEqual(target.stat().st_size, len(original))
+
+            rv = ag.revert_target(target, backup_dir=base / "backups")
+            self.assertEqual(rv.outcome, ag.RevertOutcome.RESTORED)
+            self.assertEqual(target.read_bytes(), original)
+
+    def test_patcher_stabilization_update_repatch_and_updater_defer(self) -> None:
+        import src.antigravity_patch as ag
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "Antigravity"
+            bin_dir = root / "resources" / "bin"
+            bin_dir.mkdir(parents=True)
+            home = base / "home"
+            home.mkdir()
+            ls = bin_dir / "language_server.exe"
+            ls.write_bytes(b"v1 ineligible")
+            sig = bin_dir / "language_server_no_sig.exe"
+            sig.write_bytes(b"no marker here")
+            sig_bytes = sig.read_bytes()
+
+            now = [0.0]
+
+            def _clock() -> float:
+                return now[0]
+
+            patcher = ag.AntigravityPatcher(
+                backup_dir=base / "backups",
+                roots=[root],
+                home=home,
+                stabilize_seconds=1.5,
+                rescan_seconds=10.0,
+                clock=_clock,
+                sleep_fn=lambda _s: None,
+            )
+            with patch.object(ag, "list_antigravity_processes", return_value=[]):
+                events = {e.path.name: e for e in patcher.poll_once()}
+                self.assertEqual(events[ls.name].outcome, ag.PatchOutcome.DEFERRED)
+                self.assertEqual(ls.read_bytes(), b"v1 ineligible")
+                self.assertEqual(events[sig.name].outcome, ag.PatchOutcome.SIGNATURE_MISSING)
+                self.assertEqual(sig.read_bytes(), sig_bytes)
+
+                # File changes during stabilization window -> timer resets.
+                now[0] = 0.9
+                ls.write_bytes(b"v1-upd ineligible")
+                events = {e.path.name: e for e in patcher.poll_once()}
+                self.assertEqual(events[ls.name].outcome, ag.PatchOutcome.DEFERRED)
+
+                now[0] = 1.8
+                events = {e.path.name: e for e in patcher.poll_once()}
+                self.assertEqual(events[ls.name].outcome, ag.PatchOutcome.DEFERRED)
+
+                now[0] = 2.5
+                events = {e.path.name: e for e in patcher.poll_once()}
+                self.assertEqual(events[ls.name].outcome, ag.PatchOutcome.PATCHED)
+                self.assertEqual(ls.read_bytes(), b"v1-upd inexigible")
+                self.assertEqual(events[sig.name].outcome, ag.PatchOutcome.SIGNATURE_MISSING)
+
+                # Updater active -> defer even for a stable unpatched file.
+                ls.write_bytes(b"v2 ineligible")
+                now[0] = 3.0
+                updater = [ag.ProcessInfo(pid=77, name="AntigravitySetup.exe")]
+                with patch.object(ag, "list_antigravity_processes", return_value=updater):
+                    events = {e.path.name: e for e in patcher.poll_once()}
+                    self.assertEqual(events[ls.name].outcome, ag.PatchOutcome.DEFERRED)
+                    self.assertEqual(ls.read_bytes(), b"v2 ineligible")
+
+                now[0] = 4.6
+                events = {e.path.name: e for e in patcher.poll_once()}
+                self.assertEqual(events[ls.name].outcome, ag.PatchOutcome.REPATCHED)
+                self.assertEqual(ls.read_bytes(), b"v2 inexigible")
+
+                snap = patcher.snapshot()
+                self.assertEqual(len(snap["targets"]), 2)
+                ls_state = next(t for t in snap["targets"] if t["name"] == ls.name)
+                self.assertEqual(ls_state["state"], ag.PatchState.PATCHED.value)
+                self.assertIn("Патч активен", snap["summary"])
+
+    def test_patcher_closes_whole_app_patches_and_restarts(self) -> None:
+        import src.antigravity_patch as ag
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "Antigravity"
+            bin_dir = root / "resources" / "bin"
+            bin_dir.mkdir(parents=True)
+            main = root / "Antigravity.exe"
+            main.write_bytes(b"MZ")
+            ls = bin_dir / "language_server.exe"
+            ls.write_bytes(b"locked ineligible")
+            home = base / "home"
+            home.mkdir()
+            procs = [
+                ag.ProcessInfo(pid=101, name="Antigravity.exe", image_path=str(main), create_time=10.0),
+                ag.ProcessInfo(pid=102, name="language_server.exe", image_path=str(ls), create_time=11.0),
+            ]
+            patcher = ag.AntigravityPatcher(
+                backup_dir=base / "backups",
+                roots=[root],
+                home=home,
+                stabilize_seconds=0.0,
+                rescan_seconds=10.0,
+                clock=lambda: 100.0,
+                sleep_fn=lambda _s: None,
+            )
+            with (
+                patch.object(ag, "list_antigravity_processes", return_value=procs),
+                patch.object(ag, "close_antigravity_processes") as m_close,
+                patch.object(ag, "launch_antigravity", return_value=True) as m_launch,
+            ):
+                events = patcher.poll_once(allow_restart=True)
+                ls_event = next(e for e in events if e.path == ls)
+                self.assertEqual(ls_event.outcome, ag.PatchOutcome.PATCHED)
+                self.assertEqual(ls.read_bytes(), b"locked inexigible")
+                m_close.assert_called_once()
+                m_launch.assert_called_once_with(main)
+
+            # With allow_restart=False a busy target is not closed.
+            target2 = bin_dir / "language_server_2.exe"
+            target2.write_bytes(b"ineligible busy")
+            patcher2 = ag.AntigravityPatcher(
+                backup_dir=base / "backups",
+                roots=[root],
+                home=home,
+                stabilize_seconds=0.0,
+                rescan_seconds=10.0,
+                clock=lambda: 200.0,
+                sleep_fn=lambda _s: None,
+            )
+            procs2 = [ag.ProcessInfo(pid=201, name="language_server_2.exe", image_path=str(target2))]
+            with (
+                patch.object(ag, "list_antigravity_processes", return_value=procs2),
+                patch.object(ag, "close_antigravity_processes") as m_close2,
+                patch.object(ag, "launch_antigravity") as m_launch2,
+            ):
+                events2 = patcher2.poll_once(allow_restart=False)
+                ev2 = next(e for e in events2 if e.path == target2)
+                self.assertEqual(ev2.outcome, ag.PatchOutcome.FAILED)
+                self.assertIn("занят", ev2.message)
+                self.assertEqual(target2.read_bytes(), b"ineligible busy")
+                m_close2.assert_not_called()
+                m_launch2.assert_not_called()
+
+    def test_stale_process_detection(self) -> None:
+        from src.antigravity_patch import ProcessInfo, find_stale_antigravity_processes
+
+        procs = [
+            ProcessInfo(1, "Antigravity.exe", create_time=100.0),
+            ProcessInfo(2, "language_server.exe", create_time=100.8),
+            ProcessInfo(3, "agy.exe", create_time=0.0),
+            ProcessInfo(4, "Antigravity.exe", create_time=101.5),
+        ]
+        stale = find_stale_antigravity_processes(procs, 101.0, tolerance=0.5)
+        self.assertEqual([p.pid for p in stale], [1])
+        self.assertEqual(find_stale_antigravity_processes(procs, 0.0), [])
+        self.assertEqual(find_stale_antigravity_processes(procs, -5.0), [])
+
+    def test_revert_all_restores_patched_targets(self) -> None:
+        import src.antigravity_patch as ag
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "Antigravity"
+            bin_dir = root / "resources" / "bin"
+            bin_dir.mkdir(parents=True)
+            home = base / "home"
+            home.mkdir()
+            target = bin_dir / "language_server.exe"
+            target.write_bytes(b"orig ineligible")
+            patcher = ag.AntigravityPatcher(
+                backup_dir=base / "backups",
+                roots=[root],
+                home=home,
+                stabilize_seconds=0.0,
+                rescan_seconds=10.0,
+                clock=lambda: 50.0,
+                sleep_fn=lambda _s: None,
+            )
+            with patch.object(ag, "list_antigravity_processes", return_value=[]):
+                events = patcher.poll_once()
+                self.assertEqual(events[0].outcome, ag.PatchOutcome.PATCHED)
+                self.assertEqual(target.read_bytes(), b"orig inexigible")
+                rv_events = patcher.revert_all(allow_restart=False)
+                self.assertTrue(any(e.outcome == ag.RevertOutcome.RESTORED for e in rv_events))
+                self.assertEqual(target.read_bytes(), b"orig ineligible")
+
+
+class AntigravityLogTests(unittest.TestCase):
+    def test_classify_ls_log_markers(self) -> None:
+        from src.antigravity_logs import classify_ls_log_line
+
+        cases = [
+            ("ERROR: User location is not supported for the API use.", "region_400"),
+            ('{"error":{"details":[{"reason": "unsupported_location"}]}}', "region_403_unsupported"),
+            ("Your location is not eligible for this service", "region_403_ineligible"),
+            (
+                "Your current account is not eligible for Gemini Code Assist for individuals",
+                "account_not_eligible",
+            ),
+            ("Gemini Code Assist is not currently available in your location", "account_not_eligible"),
+            ("Plans of the unified session: 0 listed;", "account_not_eligible"),
+            ("LoadCodeAssist response has no paid tier", "account_not_eligible"),
+            (
+                "VALIDATION_REQUIRED validation_url=https://accounts.google.com/o/oauth2/auth",
+                "validation_required",
+            ),
+            (
+                "URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse "
+                "Trace: 0xabc ResponseID: AKwka8_xM",
+                "success",
+            ),
+            ("I1218 http_helpers.go:844] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", None),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line[:40]):
+                self.assertEqual(classify_ls_log_line(line), expected)
+
+    def test_log_discovery_tailer_partial_lines_and_rotation(self) -> None:
+        from src.antigravity_logs import LsLogTailer, discover_ls_log_files
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            appdata = base / "AppData" / "Roaming"
+            userprofile = base / "User"
+            ls_log = appdata / "Antigravity" / "logs" / "language_server.log"
+            ls_main = appdata / "Antigravity" / "logs" / "session-1" / "ls-main.log"
+            cli_log1 = userprofile / ".gemini" / "antigravity-cli" / "log" / "cli-123.log"
+            cli_log2 = userprofile / ".gemini" / "antigravity" / "log" / "cli-456.log"
+            for f in (ls_log, ls_main, cli_log1, cli_log2):
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("old history error user location is not supported\n", encoding="utf-8")
+            (userprofile / ".gemini" / "antigravity" / "log" / "other.log").write_text("x", encoding="utf-8")
+
+            found = discover_ls_log_files(appdata=appdata, userprofile=userprofile)
+            self.assertEqual(
+                {str(p.resolve()) for p in found},
+                {str(p.resolve()) for p in (ls_log, ls_main, cli_log1, cli_log2)},
+            )
+
+            tailer = LsLogTailer(appdata=appdata, userprofile=userprofile)
+            self.assertEqual(tailer.poll(), [])  # existing history skipped
+            self.assertEqual(tailer.poll(), [])
+
+            with open(ls_log, "ab") as fh:
+                fh.write(b"partial-start ")
+            self.assertEqual(tailer.poll(), [])
+            with open(ls_log, "ab") as fh:
+                fh.write(b"rest of line\nrandom line\n")
+            new_lines = tailer.poll()
+            self.assertEqual([line for _, line in new_lines], ["partial-start rest of line", "random line"])
+
+            # Size decrease => rotation/truncation; read from beginning.
+            ls_log.write_bytes(b"streamGenerateContent ResponseID: new\n")
+            rotated = tailer.poll()
+            self.assertEqual([line for _, line in rotated], ["streamGenerateContent ResponseID: new"])
+
+    def test_log_monitor_state_transitions(self) -> None:
+        from src.antigravity_logs import AntigravityLogMonitor
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            appdata = base / "Roaming"
+            userprofile = base / "User"
+            log_dir = appdata / "Antigravity" / "logs"
+            log_dir.mkdir(parents=True)
+            log = log_dir / "language_server.log"
+            log.write_text("old line\n", encoding="utf-8")
+
+            now = [1000.0]
+            monitor = AntigravityLogMonitor(
+                appdata=appdata,
+                userprofile=userprofile,
+                clock=lambda: now[0],
+            )
+            self.assertEqual(monitor.poll(), [])
+            snap = monitor.snapshot()
+            self.assertEqual(snap["state"], "idle")
+            self.assertEqual(snap["files_count"], 1)
+
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("ERROR: User location is not supported\n")
+            now[0] = 1001.0
+            events = monitor.poll()
+            self.assertEqual([e.category for e in events], ["region_400"])
+            snap = monitor.snapshot()
+            self.assertEqual(snap["state"], "region_blocked")
+            self.assertEqual(snap["counts"]["region_400"], 1)
+            self.assertIn("регион", snap["status_text"].lower())
+
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(
+                    "URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent "
+                    "ResponseID: ok\n"
+                )
+            now[0] = 1002.0
+            events = monitor.poll()
+            self.assertEqual([e.category for e in events], ["success"])
+            snap = monitor.snapshot()
+            self.assertEqual(snap["state"], "ok")
+            self.assertEqual(snap["last_success_ts"], 1002.0)
+
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("Your current account is not eligible for Gemini Code Assist for individuals\n")
+            monitor.poll()
+            self.assertEqual(monitor.state, "account_blocked")
+
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("VALIDATION_REQUIRED validation_url=https://accounts.google.com/verify\n")
+            monitor.poll()
+            self.assertEqual(monitor.state, "validation_required")
+
+
+class AntigravityNetworkAndControllerTests(unittest.TestCase):
+    def test_pac_routes_all_antigravity_hosts_and_no_proxy_exception(self) -> None:
+        from src.antigravity_patch import AntigravityPatcher  # noqa: F401
+        from src.constants import ANTIGRAVITY_PROXY_HOSTS
+
+        self.assertTrue(set(ANTIGRAVITY_PROXY_HOSTS).issubset(set(DEFAULT_PROXY_DOMAINS)))
+        no_proxy_parts = set(build_no_proxy_value(["198.51.100.10"]).lower().split(","))
+        for host in ANTIGRAVITY_PROXY_HOSTS:
+            self.assertNotIn(host.lower(), no_proxy_parts)
+
+        pac_js = generate_pac_script(proxy_enabled=True)
+        if not NODE_EXE.is_file():
+            self.skipTest(f"Missing {NODE_EXE}")
+        vectors = [(h, "PROXY") for h in ANTIGRAVITY_PROXY_HOSTS]
+        vectors.extend(
+            [
+                ("daily-cloudcode-pa.googleapis.com", "PROXY"),
+                ("cloudcode-pa.googleapis.com", "PROXY"),
+                ("aicode.googleapis.com", "PROXY"),
+                ("accounts.google.com", "PROXY"),
+                ("oauth2.googleapis.com", "PROXY"),
+                ("r1---sn-test.lh3.googleusercontent.com", "PROXY"),
+                ("www.youtube.com", "DIRECT"),
+                ("youtubei.googleapis.com", "DIRECT"),
+            ]
+        )
+        runner_js = (
+            pac_js
+            + "\nfunction isPlainHostName(h){ return h.indexOf('.') === -1 && h.indexOf(':') === -1; }\n"
+            + f"const vectors = {json.dumps(vectors)};\n"
+            + "for (const [host, expected] of vectors) {\n"
+            + "  const res = FindProxyForURL('https://' + host + '/', host);\n"
+            + "  const ok = expected === 'PROXY' ? res.indexOf('PROXY') === 0 && !res.includes('DIRECT') : res === 'DIRECT';\n"
+            + "  if (!ok) { console.error('FAIL', host, expected, res); process.exit(1); }\n"
+            + "}\n"
+            + "console.log('AG_PAC_OK', vectors.length);\n"
+        )
+        r = subprocess.run([str(NODE_EXE), "-e", runner_js], capture_output=True, text=True, timeout=5)
+        self.assertEqual(r.returncode, 0, msg=r.stdout + r.stderr)
+        self.assertIn("AG_PAC_OK", r.stdout)
+
+    def test_xray_config_antigravity_rule_and_pinned_node(self) -> None:
+        from src.constants import ANTIGRAVITY_PROXY_HOSTS
+
+        dual = build_xray_config([SAMPLE_XHTTP, SAMPLE_GRPC])
+        rules = dual["routing"]["rules"]
+        ag_idx = next(
+            i
+            for i, r in enumerate(rules)
+            if any(d == "domain:cloudcode-pa.googleapis.com" for d in r.get("domain", []))
+        )
+        direct_idx = next(
+            i
+            for i, r in enumerate(rules)
+            if "domain:ucoz.com" in r.get("domain", []) and r.get("outboundTag") == "direct"
+        )
+        self.assertLess(ag_idx, direct_idx)
+        ag_rule = rules[ag_idx]
+        self.assertEqual(ag_rule.get("balancerTag"), "proxy-bal")
+        for host in ANTIGRAVITY_PROXY_HOSTS:
+            self.assertIn(f"domain:{host}", ag_rule["domain"])
+        self.assertIn("balancers", dual["routing"])
+        self.assertEqual(rules[-1].get("balancerTag"), "proxy-bal")
+
+        single = build_xray_config([SAMPLE_XHTTP])
+        ag_rule_single = next(
+            r for r in single["routing"]["rules"] if "domain:accounts.google.com" in r.get("domain", [])
+        )
+        self.assertEqual(ag_rule_single.get("outboundTag"), "node-0")
+        self.assertNotIn("balancers", single["routing"])
+
+        pinned = build_xray_config([SAMPLE_XHTTP, SAMPLE_GRPC], preferred_node_index=1)
+        pinned_rules = pinned["routing"]["rules"]
+        ag_rule_pinned = next(
+            r for r in pinned_rules if "domain:cloudcode-pa.googleapis.com" in r.get("domain", [])
+        )
+        self.assertEqual(ag_rule_pinned.get("outboundTag"), "node-1")
+        self.assertNotIn("balancerTag", ag_rule_pinned)
+        self.assertEqual(pinned_rules[-1].get("outboundTag"), "node-1")
+        self.assertFalse(any("balancerTag" in r for r in pinned_rules))
+        self.assertNotIn("balancers", pinned["routing"])
+
+        pinned_mod = build_xray_config([SAMPLE_XHTTP, SAMPLE_GRPC], preferred_node_index=5)
+        self.assertEqual(pinned_mod["routing"]["rules"][-1].get("outboundTag"), "node-1")
+
+        if XRAY_EXE.is_file():
+            for label, cfg in (("dual", dual), ("single", single), ("pinned", pinned)):
+                with self.subTest(config=label):
+                    tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
+                    try:
+                        json.dump(cfg, tmp, indent=2)
+                        tmp.close()
+                        res = subprocess.run(
+                            [str(XRAY_EXE), "run", "-test", "-c", tmp.name],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=10,
+                        )
+                        combined = res.stdout + res.stderr
+                        self.assertEqual(res.returncode, 0, msg=combined)
+                        self.assertIn("Configuration OK", combined)
+                    finally:
+                        if os.path.exists(tmp.name):
+                            os.unlink(tmp.name)
+
+    def test_config_roundtrip_antigravity_fields_and_timestamp_parse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "config.json"
+            cfg = AppConfig(
+                antigravity_unlock=True,
+                antigravity_protect=True,
+                antigravity_env_updated_ts=1234.5,
+            )
+            save_config(cfg, p)
+            loaded = load_config(p)
+            self.assertEqual(loaded, cfg)
+            self.assertTrue(loaded.antigravity_unlock)
+            self.assertTrue(loaded.antigravity_protect)
+            self.assertEqual(loaded.antigravity_env_updated_ts, 1234.5)
+
+            for bad in ("oops", True, None, -1, float("inf"), float("nan")):
+                malformed = AppConfig.from_dict({"antigravity_env_updated_ts": bad})
+                self.assertEqual(malformed.antigravity_env_updated_ts, 0.0, msg=repr(bad))
+            parsed = AppConfig.from_dict({"antigravity_env_updated_ts": "42.25"})
+            self.assertEqual(parsed.antigravity_env_updated_ts, 42.25)
+
+    def test_controller_env_timestamp_failover_stale_restart_and_status(self) -> None:
+        import src.antigravity_patch as ag
+        from src.antigravity_logs import LogEvent
+
+        with tempfile.TemporaryDirectory() as td:
+            root_dir = Path(td)
+            cfg_path = root_dir / "config.json"
+            fake_root = root_dir / "Antigravity"
+            fake_bin = fake_root / "resources" / "bin"
+            fake_bin.mkdir(parents=True)
+            fake_home = root_dir / "home"
+            fake_home.mkdir()
+            fake_ls = fake_bin / "language_server.exe"
+            fake_ls.write_bytes(b"binary ineligible")
+            log_dir = root_dir / "Roaming" / "Antigravity" / "logs"
+            log_dir.mkdir(parents=True)
+            log_file = log_dir / "language_server.log"
+            log_file.write_text("", encoding="utf-8")
+
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", lambda url: None),
+                patch.object(ctrl_mod, "set_antigravity_proxy", lambda *a, **kw: None),
+                patch.object(ctrl_mod, "get_local_ipv4", lambda: "192.168.1.50"),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.cfg.auto_select_strategy = False
+                ctrl.cfg.subscription_url = "https://example.org/sub"
+                ctrl.cfg.cached_vless_links = [SAMPLE_XHTTP, SAMPLE_GRPC]
+                ctrl.cfg.proxy_antigravity = True
+                ctrl.runtime = MagicMock()
+                ctrl.runtime.ensure_runtime.return_value = root_dir
+                ctrl.runtime.xray_exe.return_value = root_dir / "xray.exe"
+                ctrl.runtime.zapret_dir.return_value = root_dir / "zapret"
+                ctrl.runtime.strategy_bat_path.return_value = root_dir / "general (ALT11).bat"
+                ctrl.xray = MagicMock()
+                ctrl.xray.start = MagicMock()
+                ctrl.xray.is_running.return_value = True
+                ctrl.xray.pid = None
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.is_running.return_value = True
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.port = 17810
+                ctrl.pac_server.pac_url = "http://127.0.0.1:17810/proxy.pac?v=1"
+                ctrl.pac_server.is_running.return_value = True
+                ctrl.antigravity_patcher = ag.AntigravityPatcher(
+                    backup_dir=root_dir / "backups",
+                    roots=[fake_root],
+                    home=fake_home,
+                    stabilize_seconds=0.0,
+                    rescan_seconds=10.0,
+                    clock=lambda: 10.0,
+                    sleep_fn=lambda _s: None,
+                )
+                ctrl.antigravity_log_monitor = ctrl_mod.AntigravityLogMonitor(
+                    appdata=root_dir / "Roaming",
+                    userprofile=fake_home,
+                )
+
+                ctrl.enable()
+                self.assertGreater(ctrl.cfg.antigravity_env_updated_ts, 0.0)
+                self.assertEqual(ctrl.xray.start.call_count, 1)
+
+                self.assertTrue(ctrl.set_antigravity_unlock(True))
+                self.assertTrue(ctrl.set_antigravity_protect(True))
+                with (
+                    patch.object(ag, "list_antigravity_processes", return_value=[]),
+                    patch.object(ctrl_mod, "list_antigravity_processes", return_value=[]),
+                ):
+                    ctrl.run_antigravity_tick()
+                    self.assertEqual(fake_ls.read_bytes(), b"binary inexigible")
+
+                    # Region error with 2 servers and no stale env processes -> rotate pinned node.
+                    ctrl.xray.start.reset_mock()
+                    ctrl._ag_last_failover_ts = 0.0
+                    evt = LogEvent(timestamp=1.0, path=log_file, category="region_400", line="user location is not supported")
+                    with patch.object(ctrl_mod.time, "monotonic", return_value=1000.0):
+                        ctrl._handle_antigravity_event(evt)
+                    self.assertEqual(ctrl._antigravity_failover_index, 1)
+                    self.assertEqual(ctrl.xray.start.call_count, 1)
+                    xray_cfg = ctrl.xray.start.call_args[0][1]
+                    ag_rule = next(
+                        r for r in xray_cfg["routing"]["rules"]
+                        if "domain:cloudcode-pa.googleapis.com" in r.get("domain", [])
+                    )
+                    self.assertEqual(ag_rule.get("outboundTag"), "node-1")
+                    self.assertEqual(xray_cfg["routing"]["rules"][-1].get("outboundTag"), "node-1")
+                    self.assertIn("Germany-2", ctrl._ag_warning)
+
+                    # Rate limit blocks immediate second rotation.
+                    with patch.object(ctrl_mod.time, "monotonic", return_value=1002.0):
+                        ctrl._handle_antigravity_event(evt)
+                    self.assertEqual(ctrl.xray.start.call_count, 1)
+                    self.assertEqual(ctrl._antigravity_failover_index, 1)
+
+                    # After rate limit expires -> rotates to next node.
+                    with patch.object(ctrl_mod.time, "monotonic", return_value=1030.0):
+                        ctrl._handle_antigravity_event(evt)
+                    self.assertEqual(ctrl.xray.start.call_count, 2)
+                    self.assertEqual(ctrl._antigravity_failover_index, 0)
+
+                    # Stale env process -> restart instead of node rotation.
+                    ctrl.xray.start.reset_mock()
+                    ctrl._ag_last_restart_ts = 0.0
+                    stale_proc = ag.ProcessInfo(
+                        pid=555,
+                        name="Antigravity.exe",
+                        create_time=ctrl.cfg.antigravity_env_updated_ts - 5.0,
+                    )
+                    with (
+                        patch.object(ctrl_mod, "list_antigravity_processes", return_value=[stale_proc]),
+                        patch.object(ctrl_mod, "restart_antigravity_app", return_value=True) as m_restart,
+                        patch.object(ctrl_mod.time, "monotonic", return_value=2000.0),
+                    ):
+                        ctrl._handle_antigravity_event(evt)
+                        self.assertEqual(m_restart.call_count, 1)
+                        ctrl.xray.start.assert_not_called()
+                        with patch.object(ctrl_mod.time, "monotonic", return_value=2005.0):
+                            ctrl._handle_antigravity_event(evt)
+                        self.assertEqual(m_restart.call_count, 1)  # rate-limited
+
+                    # Proxy disabled -> warning only.
+                    with patch.object(ctrl_mod, "list_antigravity_processes", return_value=[]):
+                        ctrl.cfg.proxy_antigravity = False
+                        ctrl._ag_warning = ""
+                        with patch.object(ctrl_mod.time, "monotonic", return_value=3000.0):
+                            ctrl._handle_antigravity_event(evt)
+                        self.assertIn("Проксировать Antigravity", ctrl._ag_warning)
+                        ctrl.xray.start.reset_mock()
+                        ctrl._handle_antigravity_event(evt)
+                        ctrl.xray.start.assert_not_called()
+                        ctrl.cfg.proxy_antigravity = True
+
+                    status = ctrl.get_antigravity_status()
+                    json.dumps(status)
+                    self.assertTrue(status["unlock"])
+                    self.assertTrue(status["protect"])
+                    self.assertEqual(status["patch_summary"], "Патч активен (1/1)")
+                    self.assertEqual(status["targets"][0]["state"], "patched")
+                    self.assertIn("diagnostics", status)
+                    self.assertIn("warning", status)
+                    self.assertIn("summary", status)
+
+                    telemetry = ctrl.get_telemetry_snapshot()
+                    json.dumps(telemetry)
+                    self.assertIn("antigravity", telemetry)
+                    self.assertEqual(telemetry["antigravity"]["patch_summary"], "Патч активен (1/1)")
+
+                    # Subscription refresh resets pinned node.
+                    with patch.object(
+                        ctrl_mod,
+                        "fetch_subscription",
+                        return_value=[SAMPLE_GRPC, SAMPLE_XHTTP],
+                    ):
+                        ctrl.refresh_subscription("https://example.org/sub")
+                    self.assertIsNone(ctrl._antigravity_failover_index)
+
+                    # Rollback disables unlock and restores original bytes.
+                    rb = ctrl.revert_antigravity_patch()
+                    self.assertTrue(rb["ok"])
+                    self.assertGreaterEqual(rb["restored"], 1)
+                    self.assertFalse(ctrl.cfg.antigravity_unlock)
+                    self.assertEqual(fake_ls.read_bytes(), b"binary ineligible")
+
+                ctrl.shutdown()
+
+    def test_webui_antigravity_controls_and_ui_api(self) -> None:
+        web_dir = ROOT / "src" / "web_ui"
+        index_html = (web_dir / "index.html").read_text(encoding="utf-8")
+        app_js = (web_dir / "app.js").read_text(encoding="utf-8")
+        for needle in (
+            "chk-ag-unlock",
+            "chk-ag-protect",
+            "ag-status-desc",
+            "ag-restart-btn",
+            "ag-rollback-btn",
+            "Разблокировка входа Antigravity",
+            "Защита от ошибки 400 (Antigravity)",
+        ):
+            self.assertIn(needle, index_html)
+        for needle in (
+            "set_antigravity_unlock",
+            "set_antigravity_protect",
+            "restart_antigravity",
+            "revert_antigravity_patch",
+            "renderAntigravityStatus",
+            "snap.antigravity",
+        ):
+            self.assertIn(needle, app_js)
+
+        import src.ui as ui_mod
+        from types import SimpleNamespace
+
+        fake_ctrl = MagicMock()
+        fake_ctrl.cfg = AppConfig(
+            proxy_antigravity=True,
+            antigravity_unlock=True,
+            antigravity_protect=True,
+        )
+        fake_ctrl.is_enabled = False
+        fake_ctrl.is_game_vpn_enabled = False
+        fake_ctrl.game_vpn_routes = []
+        fake_ctrl.status_state = "off"
+        fake_ctrl.status_text = "Выключено"
+        fake_ctrl.get_antigravity_status.return_value = {
+            "unlock": True,
+            "protect": True,
+            "summary": "Патч активен (1/1)",
+            "warning": "",
+        }
+        fake_ctrl.set_antigravity_unlock.return_value = True
+        fake_ctrl.set_antigravity_protect.return_value = True
+        fake_ctrl.restart_antigravity.return_value = True
+        fake_ctrl.revert_antigravity_patch.return_value = {
+            "ok": True,
+            "events": [],
+            "restored": 1,
+            "summary": "Восстановлено оригиналов: 1",
+        }
+        with (
+            patch.object(ui_mod, "ErgoController", return_value=fake_ctrl),
+            patch.object(ui_mod, "TrayController", return_value=MagicMock()),
+        ):
+            app = ui_mod.ErgoProxyApp(start_minimized=True)
+            api = app.api
+            init_payload = api.get_initial_state()
+            json.dumps(init_payload)
+            self.assertTrue(init_payload["antigravity_unlock"])
+            self.assertTrue(init_payload["antigravity_protect"])
+            self.assertEqual(init_payload["antigravity"]["summary"], "Патч активен (1/1)")
+            self.assertEqual(api.set_antigravity_unlock(False), {"ok": True, "antigravity_unlock": False})
+            self.assertEqual(api.set_antigravity_protect(False), {"ok": True, "antigravity_protect": False})
+            self.assertEqual(api.restart_antigravity(), {"ok": True})
+            rb = api.revert_antigravity_patch()
+            json.dumps(rb)
+            self.assertTrue(rb["ok"])
+            self.assertEqual(rb["restored"], 1)
 
 
 if __name__ == "__main__":

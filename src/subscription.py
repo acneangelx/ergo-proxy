@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .constants import (
+    ANTIGRAVITY_PROXY_HOSTS,
     GAME_TUN_DIRECT_DOMAINS,
     GAME_TUN_DIRECT_TLDS,
     HTTP_PORT,
@@ -378,8 +379,13 @@ def build_xray_config(
     tun_enabled: bool = False,
     tun_routes: list[str] | None = None,
     server_ips: list[str] | None = None,
+    preferred_node_index: int | None = None,
 ) -> dict:
-    """Build complete Xray JSON config with local SOCKS5/HTTP inbounds and optional Wintun TUN."""
+    """Build complete Xray JSON config with local SOCKS5/HTTP inbounds and optional Wintun TUN.
+
+    When ``preferred_node_index`` is set, proxy traffic is pinned to that VLESS node
+    instead of using the leastPing balancer (used for Antigravity region failover).
+    """
     if not links:
         raise ValueError("Список серверов пуст")
 
@@ -422,11 +428,33 @@ def build_xray_config(
                 seen_cidrs.add(cidr)
                 direct_cidrs.append(cidr)
 
+    pinned_tag: str | None = None
+    if preferred_node_index is not None:
+        try:
+            idx = int(preferred_node_index)
+        except (TypeError, ValueError):
+            idx = 0
+        idx = max(0, idx) % len(node_outbounds)
+        pinned_tag = f"node-{idx}"
+
+    use_balancer = len(node_outbounds) >= 2 and pinned_tag is None
+    antigravity_outbound: dict = (
+        {"outboundTag": pinned_tag}
+        if pinned_tag is not None
+        else ({"balancerTag": "proxy-bal"} if use_balancer else {"outboundTag": "node-0"})
+    )
+
     rules: list[dict] = [
         {
             "type": "field",
             "ip": direct_cidrs,
             "outboundTag": "direct",
+        },
+        # Antigravity gate/auth/support hosts must always traverse Xray -> VPS.
+        {
+            "type": "field",
+            "domain": [f"domain:{d}" for d in ANTIGRAVITY_PROXY_HOSTS],
+            **antigravity_outbound,
         },
         {
             "type": "field",
@@ -495,7 +523,7 @@ def build_xray_config(
         },
     }
 
-    if len(node_outbounds) >= 2:
+    if use_balancer:
         cfg["burstObservatory"] = {
             "subjectSelector": ["node-"],
             "pingConfig": {
@@ -516,6 +544,10 @@ def build_xray_config(
         ]
         cfg["routing"]["rules"].append(
             {"type": "field", "network": "tcp,udp", "balancerTag": "proxy-bal"}
+        )
+    elif pinned_tag is not None:
+        cfg["routing"]["rules"].append(
+            {"type": "field", "network": "tcp,udp", "outboundTag": pinned_tag}
         )
     else:
         cfg["routing"]["rules"].append(

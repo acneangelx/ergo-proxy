@@ -106,6 +106,19 @@ def clamp_window_opacity(value: object, default: float = 0.94) -> float:
     return max(0.82, min(1.0, round(num, 2)))
 
 
+def _parse_timestamp(value: object, default: float = 0.0) -> float:
+    """Parse a non-negative finite unix timestamp safely."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        return default
+    if not math.isfinite(num) or num < 0:
+        return default
+    return num
+
+
 YOUTUBE_WS_MODES: tuple[str, ...] = ("ws-disorder", "ws-fake", "ws-disorder2", "disabled")
 
 
@@ -136,6 +149,9 @@ class AppConfig:
     auto_select_strategy: bool = True
     autostart: bool = False
     proxy_antigravity: bool = False
+    antigravity_unlock: bool = False
+    antigravity_protect: bool = False
+    antigravity_env_updated_ts: float = 0.0
     custom_domains: list[str] = field(default_factory=list)
     game_vpn_targets: str = ""
     show_cs2_on_main: bool = False
@@ -163,6 +179,9 @@ class AppConfig:
             auto_select_strategy=bool(data.get("auto_select_strategy", True)),
             autostart=bool(data.get("autostart", False)),
             proxy_antigravity=bool(data.get("proxy_antigravity", False)),
+            antigravity_unlock=bool(data.get("antigravity_unlock", False)),
+            antigravity_protect=bool(data.get("antigravity_protect", False)),
+            antigravity_env_updated_ts=_parse_timestamp(data.get("antigravity_env_updated_ts", 0.0)),
             custom_domains=normalize_domain_list(data.get("custom_domains", [])),
             game_vpn_targets=str(data.get("game_vpn_targets", "") or "").strip(),
             show_cs2_on_main=bool(data.get("show_cs2_on_main", False)),
