@@ -88,6 +88,8 @@ from src.win_system import (  # noqa: E402
     ProcessJobGuard,
     SystemLifecycleWatcher,
     build_no_proxy_value,
+    has_stale_ergoproxy_pac,
+    is_ergoproxy_pac_url,
     trim_working_set,
 )
 from src.xray_runner import XrayRunner  # noqa: E402
@@ -1326,7 +1328,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
     def test_version_and_rotating_logging(self) -> None:
         import logging
 
-        self.assertEqual(APP_VERSION, "2.1.0")
+        self.assertEqual(APP_VERSION, "2.1.1")
         trim_working_set()
 
         with tempfile.TemporaryDirectory() as td:
@@ -2463,6 +2465,66 @@ class AntigravityNetworkAndControllerTests(unittest.TestCase):
             json.dumps(rb)
             self.assertTrue(rb["ok"])
             self.assertEqual(rb["restored"], 1)
+
+
+
+class PacStaleCleanupTests(unittest.TestCase):
+    def test_is_ergoproxy_pac_url(self) -> None:
+        self.assertTrue(is_ergoproxy_pac_url("http://127.0.0.1:17810/proxy.pac?v=2"))
+        self.assertTrue(is_ergoproxy_pac_url("http://localhost:17810/proxy.pac"))
+        self.assertTrue(is_ergoproxy_pac_url("http://[::1]:17810/proxy.pac"))
+        self.assertFalse(is_ergoproxy_pac_url("http://127.0.0.1:17809/proxy.pac"))
+        self.assertFalse(is_ergoproxy_pac_url("http://127.0.0.1:17810/other"))
+        self.assertFalse(is_ergoproxy_pac_url("http://example.com/proxy.pac"))
+        self.assertFalse(is_ergoproxy_pac_url(None))
+        self.assertFalse(is_ergoproxy_pac_url(""))
+
+    def test_has_stale_ergoproxy_pac_detects_registry_and_connection_cache(self) -> None:
+        import src.win_system as win_mod
+
+        with patch.object(win_mod, "get_windows_pac_url", return_value="http://127.0.0.1:17810/proxy.pac?v=2"):
+            with patch.object(win_mod, "_read_wininet_connection_bytes", return_value=b""):
+                self.assertTrue(has_stale_ergoproxy_pac())
+
+        with patch.object(win_mod, "get_windows_pac_url", return_value=None):
+            with patch.object(
+                win_mod,
+                "_read_wininet_connection_bytes",
+                return_value=b"\x00" * 20 + b"http://127.0.0.1:17810/proxy.pac?v=2" + b"\x00" * 10,
+            ):
+                self.assertTrue(has_stale_ergoproxy_pac())
+            with patch.object(
+                win_mod,
+                "_read_wininet_connection_bytes",
+                return_value="http://localhost:17810/proxy.pac".encode("utf-16le"),
+            ):
+                self.assertTrue(has_stale_ergoproxy_pac())
+            with patch.object(
+                win_mod,
+                "_read_wininet_connection_bytes",
+                return_value=b"http://example.com/proxy.pac",
+            ):
+                self.assertFalse(has_stale_ergoproxy_pac())
+
+    def test_controller_initialize_clears_leftover_local_pac_without_dirty_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            save_config(AppConfig(dirty_proxy_set=False), cfg_path)
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "has_stale_ergoproxy_pac", return_value=True),
+                patch.object(ctrl_mod, "set_windows_pac") as m_pac,
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.runtime = MagicMock()
+                ctrl.runtime.list_strategies.return_value = []
+                ctrl.pac_server = MagicMock()
+                ctrl._start_maintenance_thread = MagicMock()
+                ctrl._start_antigravity_thread = MagicMock()
+                ctrl.initialize()
+                m_pac.assert_called_once_with(None)
+                self.assertFalse(ctrl.cfg.dirty_proxy_set)
 
 
 if __name__ == "__main__":

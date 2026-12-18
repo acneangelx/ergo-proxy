@@ -31,8 +31,13 @@ logger = logging.getLogger("ErgoProxy")
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _INTERNET_SETTINGS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+_INTERNET_CONNECTIONS_KEY = _INTERNET_SETTINGS_KEY + r"\Connections"
 _INTERNET_OPTION_REFRESH = 37
 _INTERNET_OPTION_SETTINGS_CHANGED = 39
+_INTERNET_OPTION_PER_CONNECTION_OPTION = 75
+_INTERNET_PER_CONN_FLAGS = 1
+_INTERNET_PER_CONN_AUTOCONFIG_URL = 4
+_PROXY_TYPE_DIRECT = 1
 _HWND_BROADCAST = 0xFFFF
 _WM_SETTINGCHANGE = 0x001A
 _SMTO_ABORTIFHUNG = 0x0002
@@ -557,6 +562,127 @@ def notify_wininet_settings_changed() -> None:
         logger.warning("InternetSetOptionW failed: %s", exc)
 
 
+class _InternetPerConnOptionValue(ctypes.Union):
+    _fields_ = [
+        ("dwValue", wintypes.DWORD),
+        ("pszValue", wintypes.LPWSTR),
+        ("ftValue", wintypes.FILETIME),
+    ]
+
+
+class _InternetPerConnOption(ctypes.Structure):
+    _fields_ = [
+        ("dwOption", wintypes.DWORD),
+        ("value", _InternetPerConnOptionValue),
+    ]
+
+
+class _InternetPerConnOptionList(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("pszConnection", wintypes.LPWSTR),
+        ("dwOptionCount", wintypes.DWORD),
+        ("dwOptionError", wintypes.DWORD),
+        ("pOptions", ctypes.POINTER(_InternetPerConnOption)),
+    ]
+
+
+def _reset_wininet_connection_to_direct() -> None:
+    """Clear cached WinINet connection flags/PAC URL left in DefaultConnectionSettings."""
+    try:
+        opts = (_InternetPerConnOption * 2)()
+        opts[0].dwOption = _INTERNET_PER_CONN_FLAGS
+        opts[0].value.dwValue = _PROXY_TYPE_DIRECT
+        opts[1].dwOption = _INTERNET_PER_CONN_AUTOCONFIG_URL
+        opts[1].value.pszValue = None
+        option_list = _InternetPerConnOptionList()
+        option_list.dwSize = ctypes.sizeof(_InternetPerConnOptionList)
+        option_list.pszConnection = None
+        option_list.dwOptionCount = 2
+        option_list.dwOptionError = 0
+        option_list.pOptions = opts
+        wininet = ctypes.windll.wininet
+        wininet.InternetSetOptionW.restype = wintypes.BOOL
+        wininet.InternetSetOptionW(
+            None,
+            _INTERNET_OPTION_PER_CONNECTION_OPTION,
+            ctypes.byref(option_list),
+            ctypes.sizeof(option_list),
+        )
+    except Exception as exc:
+        logger.debug("Failed to reset WinINet connection PAC state: %s", exc)
+
+
+def get_windows_pac_url() -> str | None:
+    """Read HKCU AutoConfigURL without modifying system settings."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            _INTERNET_SETTINGS_KEY,
+            0,
+            winreg.KEY_QUERY_VALUE,
+        ) as key:
+            value, _kind = winreg.QueryValueEx(key, "AutoConfigURL")
+    except (FileNotFoundError, OSError):
+        return None
+    text = str(value or "").strip()
+    return text or None
+
+
+def is_ergoproxy_pac_url(url: str | None) -> bool:
+    """Return True when URL points to ErgoProxy's own local PAC endpoint."""
+    if not url:
+        return False
+    try:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(str(url).strip())
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        path = parsed.path.lower()
+    except Exception:
+        return False
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    if port != PAC_PORT:
+        return False
+    return path.endswith("/proxy.pac") or path == "/"
+
+
+def _read_wininet_connection_bytes() -> bytes:
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            _INTERNET_CONNECTIONS_KEY,
+            0,
+            winreg.KEY_QUERY_VALUE,
+        ) as key:
+            value, kind = winreg.QueryValueEx(key, "DefaultConnectionSettings")
+    except (FileNotFoundError, OSError):
+        return b""
+    if kind != winreg.REG_BINARY or not isinstance(value, (bytes, bytearray)):
+        return b""
+    return bytes(value)
+
+
+def has_stale_ergoproxy_pac() -> bool:
+    """Detect leftover AutoConfigURL or cached WinINet connection state from ErgoProxy."""
+    if is_ergoproxy_pac_url(get_windows_pac_url()):
+        return True
+    data = _read_wininet_connection_bytes()
+    if not data:
+        return False
+    markers = (
+        f"127.0.0.1:{PAC_PORT}/proxy.pac",
+        f"localhost:{PAC_PORT}/proxy.pac",
+        f"[::1]:{PAC_PORT}/proxy.pac",
+    )
+    for marker in markers:
+        if marker.encode("ascii") in data or marker.encode("utf-16le") in data:
+            return True
+    return False
+
+
 def set_windows_pac(pac_url: str | None) -> None:
     """Set or remove Windows AutoConfigURL (PAC) for the current user."""
     with winreg.OpenKey(
@@ -572,6 +698,10 @@ def set_windows_pac(pac_url: str | None) -> None:
                 winreg.DeleteValue(key, "AutoConfigURL")
             except FileNotFoundError:
                 pass
+    if not pac_url:
+        # Also rewrite DefaultConnectionSettings flags/PAC URL; deleting the registry
+        # value alone leaves the old local PAC URL cached for WinINet/Firefox.
+        _reset_wininet_connection_to_direct()
     notify_wininet_settings_changed()
 
 

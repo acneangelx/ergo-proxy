@@ -74,6 +74,7 @@ from .subscription import (
 from .win_system import (
     ProcessJobGuard,
     get_local_ipv4,
+    has_stale_ergoproxy_pac,
     is_admin,
     open_logs_folder,
     open_telegram_proxy,
@@ -204,7 +205,13 @@ class ErgoController:
 
     def initialize(self) -> list[str]:
         """Extract runtime if needed, recover from dirty exit, and start passive PAC/IPC server."""
-        if self.cfg.dirty_proxy_set:
+        stale_pac = False
+        if not self.cfg.dirty_proxy_set:
+            try:
+                stale_pac = has_stale_ergoproxy_pac()
+            except Exception as exc:
+                logger.debug("Stale PAC check failed: %s", exc)
+        if self.cfg.dirty_proxy_set or stale_pac:
             try:
                 set_windows_pac(None)
             except Exception as exc:
