@@ -424,6 +424,10 @@ class PacAndConfigTests(unittest.TestCase):
         self.assertIn("198.51.100.11", parts)
         self.assertEqual(parts.count("localhost"), 1)
 
+    def test_patreon_domains_in_default_proxy_domains(self) -> None:
+        for domain in ("patreon.com", "patreonusercontent.com", "patreoncommunity.com"):
+            self.assertIn(domain, DEFAULT_PROXY_DOMAINS)
+
 
 class UpdaterTests(unittest.TestCase):
     def test_version_parsing_and_comparison(self) -> None:

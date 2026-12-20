@@ -189,6 +189,10 @@ DEFAULT_PROXY_DOMAINS = (
     "googleusercontent.com",
     "gvt1.com",
     "gvt2.com",
+    # Patreon
+    "patreon.com",
+    "patreonusercontent.com",
+    "patreoncommunity.com",
 )
 
 # Russian/CIS domains and TLDs routed directly by Xray even if an app sends them to HTTP/SOCKS proxy.
