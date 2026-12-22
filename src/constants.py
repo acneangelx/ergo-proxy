@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 APP_NAME = "ErgoProxy"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 BUNDLE_VERSION = "1.2.0-z2.0.0-x26.10.31-w0.14.1"
 MUTEX_NAME = "Local\\ErgoProxy_SingleInstance_Mutex"
 AUTOSTART_TASK_NAME = "ErgoProxy Autostart"
@@ -189,6 +189,7 @@ DEFAULT_PROXY_DOMAINS = (
     "googleusercontent.com",
     "gvt1.com",
     "gvt2.com",
+    "meet.google.com",
     # Patreon
     "patreon.com",
     "patreonusercontent.com",
@@ -209,6 +210,9 @@ XRAY_DIRECT_DOMAINS = (
     "ucoz.org",
     "uid.me",
     "unet.com",
+    "faceit.com",
+    "faceit-cdn.net",
+    "hiperz.com",
 )
 
 # Local and private bypass entries for Antigravity HTTP_PROXY / HTTPS_PROXY.
@@ -242,6 +246,12 @@ AG_NO_PROXY_ENTRIES = (
     ".uid.me",
     "unet.com",
     ".unet.com",
+    "faceit.com",
+    ".faceit.com",
+    "faceit-cdn.net",
+    ".faceit-cdn.net",
+    "hiperz.com",
+    ".hiperz.com",
 )
 
 # Services handled directly via Zapret or Russian/local networks (never proxied in PAC).
@@ -272,6 +282,9 @@ ALWAYS_DIRECT_DOMAINS = (
     "ya.ru",
     "yandex.ru",
     "yandex.net",
+    "faceit.com",
+    "faceit-cdn.net",
+    "hiperz.com",
 )
 
 RU_DIRECT_TLDS = (".ru", ".su", ".рф", ".xn--p1ai", ".by")

@@ -114,6 +114,8 @@
       "set-version-lbl",
       "set-update-btn",
       "open-logs-btn",
+      "happ-status-lbl",
+      "kill-happ-btn",
       "set-cs2-btn",
       "set-cs2-input",
       "set-cs2-paste-btn",
@@ -635,6 +637,12 @@
     }
   }
 
+  function syncHappStatusUI(happObj) {
+    if (!els["happ-status-lbl"]) return;
+    const isRunning = Boolean(happObj && happObj.running);
+    els["happ-status-lbl"].textContent = isRunning ? "Службы Happ · активен" : "Службы Happ · выкл.";
+  }
+
   function hydrateInitialState(data) {
     if (!data) return;
     state.enabled = Boolean(data.enabled);
@@ -682,6 +690,7 @@
     renderDomainChips();
     setDomainEditMode(false);
     syncStatusUI();
+    syncHappStatusUI(data.happ);
     updateSparkline(0, 0);
 
     if (state.pendingUpdate) {
@@ -925,7 +934,12 @@
       setTimeout(() => els["dom-add-input"].focus(), 60);
     }
 
-    els["open-settings-btn"].addEventListener("click", () => navigateTo("view-settings"));
+    els["open-settings-btn"].addEventListener("click", () => {
+      navigateTo("view-settings");
+      callApi("get_happ_status").then((res) => {
+        if (res && res.ok) syncHappStatusUI(res);
+      });
+    });
     els["open-domains-btn"].addEventListener("click", openDomainsView);
     els["tile-zapret"].addEventListener("click", () => navigateTo("view-zapret"));
     els["tile-proxy"].addEventListener("click", () => {
@@ -1150,6 +1164,27 @@
     });
 
     els["open-logs-btn"].addEventListener("click", () => callApi("open_logs_folder"));
+
+    els["kill-happ-btn"].addEventListener("click", async () => {
+      els["kill-happ-btn"].disabled = true;
+      els["kill-happ-btn"].textContent = "Остановка...";
+      const res = await callApi("kill_happ");
+      els["kill-happ-btn"].disabled = false;
+      els["kill-happ-btn"].textContent = "Остановить Happ";
+      if (!res || !res.ok) {
+        if (res && res.error) showToast(res.error);
+        return;
+      }
+      if (res.happ) syncHappStatusUI(res.happ);
+      const stopped = []
+        .concat(Array.isArray(res.stopped_services) ? res.stopped_services : [])
+        .concat(Array.isArray(res.killed_processes) ? res.killed_processes : []);
+      if (stopped.length > 0) {
+        showToast(`Happ остановлен: ${stopped.join(", ")}`);
+      } else {
+        showToast("Службы и процессы Happ не запущены.");
+      }
+    });
 
     els["set-update-btn"].addEventListener("click", async () => {
       if (state.pendingUpdate) {

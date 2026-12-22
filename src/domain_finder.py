@@ -337,6 +337,111 @@ def _matches_domain_or_parent(domain: str, pool: Iterable[str]) -> bool:
     return False
 
 
+_UMBRELLA_DOMAINS = frozenset(
+    {
+        "google.com",
+        "microsoft.com",
+        "apple.com",
+        "amazon.com",
+        "yahoo.com",
+        "live.com",
+        "github.com",
+        "cloudflare.com",
+        "amazonaws.com",
+        "live.net",
+        "office.com",
+        "googleapis.com",
+    }
+)
+
+_MAIN_TLDS = frozenset(
+    {
+        "com",
+        "org",
+        "net",
+        "io",
+        "ai",
+        "app",
+        "dev",
+        "me",
+        "so",
+        "co",
+        "tv",
+        "gg",
+        "cloud",
+        "site",
+        "new",
+        "chat",
+        "pro",
+        "xyz",
+        "tech",
+        "edu",
+        "gov",
+        "info",
+        "biz",
+        "fm",
+        "sh",
+        "to",
+        "cc",
+        "ly",
+        "link",
+        "page",
+        "design",
+        "tools",
+        "work",
+        "space",
+        "world",
+    }
+)
+
+_JUNK_SUBSTRINGS = (
+    "followers",
+    "hile",
+    "takipci",
+    "hack",
+    "adder",
+    "gainer",
+    "checker",
+    "sepeti",
+    "achat-",
+    "acheter",
+    "ggoogle",
+    "adgoogle",
+    "imstagram",
+    "imtagram",
+    "instagran",
+    "instagrem",
+    "instagrm",
+    "instagtram",
+    "instagrampartners",
+    "bookstagram",
+    "carstagram",
+    "chickstagram",
+    "wwwinstagram",
+)
+
+
+def _is_v2fly_junk_domain(host: str, service_slug: str) -> bool:
+    labels = host.split(".")
+    if len(labels) < 2:
+        return True
+    first, tld = labels[0], labels[-1]
+    # Bare ccTLD fragments like "com.af", "com.ag"
+    if len(labels) == 2 and first in ("com", "co", "org", "net"):
+        return True
+    # Spam / typosquatting clones in community lists
+    if not (len(labels) == 2 and first == service_slug):
+        if any(bad in host for bad in _JUNK_SUBSTRINGS):
+            return True
+    # Regional ccTLD mirror floods (e.g. google.ad .. google.zw, google.com.af, google.co.za, google.berlin)
+    if len(service_slug) >= 3 and first == service_slug:
+        if len(labels) == 2 and tld not in _MAIN_TLDS:
+            return True
+        if len(labels) == 3 and labels[1] in ("com", "co") and tld not in _MAIN_TLDS:
+            return True
+    return False
+
+
 def _is_direct_or_ru(domain: str) -> bool:
     d = domain.lower()
     if any(d.endswith(tld) for tld in RU_DIRECT_TLDS):
@@ -445,6 +550,8 @@ def fetch_v2fly_domains(
                 host = host[4:]
             if not _is_valid_hostname(host) or _is_direct_or_ru(host):
                 continue
+            if _is_v2fly_junk_domain(host, service_slug):
+                continue
             collected.append(host)
 
     _fetch_file(service_slug, 0)
@@ -453,9 +560,14 @@ def fetch_v2fly_domains(
 
     collapsed = _collapse_redundant_subdomains(collected)
     collapsed.sort(
-        key=lambda d: (0 if (len(service_slug) >= 3 and service_slug in d) else 1, d)
+        key=lambda d: (
+            0 if d.rsplit(".", 1)[-1] in _MAIN_TLDS else 1,
+            0 if (len(service_slug) >= 3 and service_slug in d) else 1,
+            len(d),
+            d,
+        )
     )
-    return (collapsed[:60], root_found)
+    return (collapsed[:15], root_found)
 
 
 def _extract_csp_hosts(csp_header: str) -> list[str]:
@@ -589,22 +701,40 @@ def search_service_domains(
     warnings: list[str] = []
     merged: dict[str, DomainSuggestion] = {}
 
-    v2_domains, v2_found = fetch_v2fly_domains(
-        slug,
-        eff_opener,
-        base_url=v2fly_base_url,
+    exact_root = _to_root_domain(exact_host) if exact_host else ""
+    is_umbrella_subdomain = bool(
+        exact_host
+        and exact_root
+        and exact_root in _UMBRELLA_DOMAINS
+        and exact_host != exact_root
+        and _is_valid_hostname(exact_host)
     )
-    if v2_domains:
-        sources_used.append("v2fly")
-        for dom in v2_domains:
-            merged[dom] = DomainSuggestion(domain=dom, recommended=True, source="v2fly")
+
+    v2_domains: list[str] = []
+    v2_found = False
+    if is_umbrella_subdomain:
+        if not _is_direct_or_ru(exact_host):
+            merged[exact_host] = DomainSuggestion(domain=exact_host, recommended=True, source="input")
+            sources_used.append("input")
+    else:
+        v2_domains, v2_found = fetch_v2fly_domains(
+            slug,
+            eff_opener,
+            base_url=v2fly_base_url,
+        )
+        if v2_domains:
+            sources_used.append("v2fly")
+            for dom in v2_domains:
+                merged[dom] = DomainSuggestion(domain=dom, recommended=True, source="v2fly")
 
     live_err = ""
-    if force_live or len(v2_domains) <= 1:
+    if force_live or (not is_umbrella_subdomain and len(v2_domains) <= 1):
         live_list, live_err = probe_live_site_domains(probe_url, slug, eff_opener)
         if live_list:
             sources_used.append("live")
             for item in live_list:
+                if is_umbrella_subdomain and (item.domain == exact_root or item.domain in _UMBRELLA_DOMAINS):
+                    continue
                 prev = merged.get(item.domain)
                 if prev is None:
                     merged[item.domain] = item
@@ -614,7 +744,7 @@ def search_service_domains(
                         recommended=(prev.recommended or item.recommended),
                         source=prev.source,
                     )
-        elif live_err and not v2_domains:
+        elif live_err and not v2_domains and not is_umbrella_subdomain:
             warnings.append(f"Не удалось загрузить страницу сайта: {live_err}")
 
     if not merged and exact_host and _is_valid_hostname(exact_host) and not _is_direct_or_ru(exact_host):

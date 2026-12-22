@@ -283,6 +283,215 @@ def kill_orphan_process_by_path(exe_path: Path) -> int:
     return killed
 
 
+_HAPP_EXACT_PROCESS_NAMES = frozenset(
+    {
+        "happ.exe",
+        "happd.exe",
+        "happ-diag.exe",
+        "happ-tcping.exe",
+        "tun2proxy-bin.exe",
+        "udpgw-server.exe",
+    }
+)
+_HAPP_PATH_GUARDED_NAMES = frozenset({"xray.exe", "sing-box.exe"})
+_HAPP_ACTIVE_STATES = frozenset({"RUNNING", "START_PENDING", "STOP_PENDING"})
+
+
+def _is_happ_process(exe_name: str, full_path: str) -> bool:
+    low_name = str(exe_name or "").strip().lower()
+    if low_name in _HAPP_EXACT_PROCESS_NAMES:
+        return True
+    if low_name in _HAPP_PATH_GUARDED_NAMES:
+        low_path = str(full_path or "").replace("/", "\\").lower()
+        return "\\happ\\" in low_path
+    return False
+
+
+def _list_happ_services() -> list[tuple[str, str]]:
+    """Return active Windows services belonging to Happ (e.g. HappService)."""
+    if sys.platform != "win32":
+        return []
+    services: list[tuple[str, str]] = []
+    try:
+        res = subprocess.run(
+            ["sc.exe", "query", "type=", "service", "state=", "active"],
+            capture_output=True,
+            text=True,
+            encoding="oem",
+            errors="replace",
+            creationflags=_CREATE_NO_WINDOW,
+            timeout=4,
+        )
+        cur_name = ""
+        for raw_line in (res.stdout or "").splitlines():
+            line = raw_line.strip()
+            if line.upper().startswith("SERVICE_NAME:"):
+                cur_name = line.split(":", 1)[1].strip()
+            elif line.upper().startswith("STATE") and cur_name:
+                if "happ" in cur_name.lower():
+                    state_tok = ""
+                    parts = line.split()
+                    for tok in parts:
+                        up = tok.upper()
+                        if up in _HAPP_ACTIVE_STATES or up == "STOPPED":
+                            state_tok = up
+                            break
+                    if state_tok in _HAPP_ACTIVE_STATES:
+                        services.append((cur_name, state_tok))
+                cur_name = ""
+    except Exception as exc:
+        logger.debug("_list_happ_services error: %s", exc)
+
+    if not services:
+        try:
+            res = subprocess.run(
+                ["sc.exe", "query", "HappService"],
+                capture_output=True,
+                text=True,
+                encoding="oem",
+                errors="replace",
+                creationflags=_CREATE_NO_WINDOW,
+                timeout=4,
+            )
+            text_up = (res.stdout or "").upper()
+            if any(st in text_up for st in _HAPP_ACTIVE_STATES):
+                for st in _HAPP_ACTIVE_STATES:
+                    if st in text_up:
+                        services.append(("HappService", st))
+                        break
+        except Exception as exc:
+            logger.debug("sc query HappService fallback error: %s", exc)
+
+    return services
+
+
+def _find_happ_processes() -> list[tuple[int, str, str]]:
+    """Return [(pid, exe_name, full_path)] for running Happ processes (never touches ErgoProxy runtime)."""
+    if sys.platform != "win32" or _K32 is None:
+        return []
+    snap = _K32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        return []
+
+    matches: list[tuple[int, str, str]] = []
+    my_pid = os.getpid()
+    pe = _ProcessEntry32W()
+    pe.dwSize = ctypes.sizeof(pe)
+    buf = ctypes.create_unicode_buffer(1024)
+    try:
+        if not _K32.Process32FirstW(snap, ctypes.byref(pe)):
+            return []
+        while True:
+            pid = int(pe.th32ProcessID)
+            exe_name = str(pe.szExeFile or "")
+            low_name = exe_name.lower()
+            if pid > 0 and pid != my_pid and (
+                low_name in _HAPP_EXACT_PROCESS_NAMES or low_name in _HAPP_PATH_GUARDED_NAMES
+            ):
+                full_path = ""
+                h_query = _K32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if h_query:
+                    try:
+                        size = wintypes.DWORD(len(buf))
+                        if _K32.QueryFullProcessImageNameW(h_query, 0, buf, ctypes.byref(size)):
+                            full_path = buf.value
+                    finally:
+                        _K32.CloseHandle(h_query)
+                if _is_happ_process(exe_name, full_path):
+                    matches.append((pid, exe_name, full_path))
+            if not _K32.Process32NextW(snap, ctypes.byref(pe)):
+                break
+    except Exception as exc:
+        logger.debug("_find_happ_processes error: %s", exc)
+    finally:
+        _K32.CloseHandle(snap)
+    return matches
+
+
+def _reset_windows_proxy_enable() -> bool:
+    """Clear leftover manual ProxyEnable=1 (e.g. from Happ) without touching AutoConfigURL."""
+    if sys.platform != "win32":
+        return False
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            _INTERNET_SETTINGS_KEY,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+        notify_wininet_settings_changed()
+        return True
+    except Exception as exc:
+        logger.debug("_reset_windows_proxy_enable error: %s", exc)
+        return False
+
+
+def get_happ_status() -> dict:
+    """Return live status of Happ Windows services and processes."""
+    services = _list_happ_services()
+    procs = _find_happ_processes()
+    return {
+        "running": bool(services or procs),
+        "services": [name for name, _ in services],
+        "processes": sorted({name for _, name, _ in procs}),
+    }
+
+
+def kill_happ() -> dict:
+    """Stop Happ Windows services, terminate Happ processes (never ErgoProxy xray), and reset ProxyEnable."""
+    stopped_services: list[str] = []
+    killed_processes: list[str] = []
+
+    services = _list_happ_services()
+    for svc_name, _ in services:
+        try:
+            subprocess.run(
+                ["sc.exe", "stop", svc_name],
+                capture_output=True,
+                text=True,
+                encoding="oem",
+                errors="replace",
+                creationflags=_CREATE_NO_WINDOW,
+                timeout=5,
+            )
+            stopped_services.append(svc_name)
+        except Exception as exc:
+            logger.warning("Failed to stop service %s: %s", svc_name, exc)
+
+    if stopped_services:
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not _list_happ_services():
+                break
+            time.sleep(0.25)
+
+    procs = _find_happ_processes()
+    if sys.platform == "win32" and _K32 is not None:
+        for pid, exe_name, _full_path in procs:
+            h_term = _K32.OpenProcess(_PROCESS_TERMINATE | _SYNCHRONIZE, False, pid)
+            if not h_term:
+                h_term = _K32.OpenProcess(_PROCESS_TERMINATE, False, pid)
+            if h_term:
+                try:
+                    if _K32.TerminateProcess(h_term, 1):
+                        _K32.WaitForSingleObject(h_term, 1500)
+                        if exe_name not in killed_processes:
+                            killed_processes.append(exe_name)
+                        logger.info("Terminated Happ process %s (pid=%d)", exe_name, pid)
+                finally:
+                    _K32.CloseHandle(h_term)
+
+    proxy_reset = _reset_windows_proxy_enable()
+    after = get_happ_status()
+    return {
+        "stopped_services": stopped_services,
+        "killed_processes": killed_processes,
+        "proxy_reset": proxy_reset,
+        "still_running": bool(after["running"]),
+    }
+
+
 class SystemLifecycleWatcher:
     """Invisible Win32 top-level window listening for shutdown/logoff and wake-from-sleep."""
 

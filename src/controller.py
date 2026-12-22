@@ -73,9 +73,11 @@ from .subscription import (
 )
 from .win_system import (
     ProcessJobGuard,
+    get_happ_status,
     get_local_ipv4,
     has_stale_ergoproxy_pac,
     is_admin,
+    kill_happ,
     open_logs_folder,
     open_telegram_proxy,
     set_antigravity_proxy,
@@ -915,6 +917,27 @@ class ErgoController:
     def open_logs_folder(self) -> None:
         """Open Explorer highlighting the ErgoProxy log file."""
         open_logs_folder(LOG_PATH)
+
+    def get_happ_status(self) -> dict:
+        """Return live running state of Happ services and processes."""
+        return get_happ_status()
+
+    def kill_happ(self) -> dict:
+        """Stop Happ services/processes and re-assert ErgoProxy PAC when enabled."""
+        res = kill_happ()
+        with self._lock:
+            if self._enabled and self.cfg.cached_vless_links:
+                try:
+                    set_windows_pac(self.pac_server.pac_url)
+                except Exception as exc:
+                    logger.warning("Failed to re-apply PAC after kill_happ: %s", exc)
+        logger.info(
+            "Happ killswitch: stopped_services=%s killed_processes=%s still_running=%s",
+            res.get("stopped_services"),
+            res.get("killed_processes"),
+            res.get("still_running"),
+        )
+        return res
 
     # ==================== Antigravity unlock & error-400 protection ====================
 

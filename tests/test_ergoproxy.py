@@ -206,6 +206,9 @@ class SubscriptionAndXrayTests(unittest.TestCase):
                 self.assertTrue(direct_domain_rules)
                 self.assertIn("domain:ucoz.com", direct_domain_rules[0])
                 self.assertIn("domain:ru", direct_domain_rules[0])
+                self.assertIn("domain:faceit.com", direct_domain_rules[0])
+                self.assertIn("domain:faceit-cdn.net", direct_domain_rules[0])
+                self.assertIn("domain:hiperz.com", direct_domain_rules[0])
                 tmp = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
                 try:
                     json.dump(cfg, tmp, indent=2)
@@ -343,9 +346,14 @@ class PacAndConfigTests(unittest.TestCase):
             ("ogs.google.com", "PROXY"),
             ("csp.withgoogle.com", "PROXY"),
             ("apis.google.com", "PROXY"),
+            ("meet.google.com", "PROXY"),
             ("youtube.googleapis.com", "DIRECT"),
             ("yt3.googleusercontent.com", "DIRECT"),
             ("youtube-nocookie.com", "DIRECT"),
+            ("www.faceit.com", "DIRECT"),
+            ("api.faceit.com", "DIRECT"),
+            ("assets.faceit-cdn.net", "DIRECT"),
+            ("de.hiperz.com", "DIRECT"),
             ("discord.com", "DIRECT"),
             ("gateway.discord.gg", "DIRECT"),
             ("cdn.discordapp.net", "DIRECT"),
@@ -420,6 +428,10 @@ class PacAndConfigTests(unittest.TestCase):
         self.assertIn(".ucoz.com", parts)
         self.assertIn("uid.me", parts)
         self.assertIn(".uid.me", parts)
+        self.assertIn("faceit.com", parts)
+        self.assertIn(".faceit.com", parts)
+        self.assertIn("faceit-cdn.net", parts)
+        self.assertIn("hiperz.com", parts)
         self.assertIn("198.51.100.10", parts)
         self.assertIn("198.51.100.11", parts)
         self.assertEqual(parts.count("localhost"), 1)
@@ -1073,6 +1085,139 @@ class V130RefactorTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_domain_finder_umbrella_and_cctld_filter(self) -> None:
+        from src.domain_finder import fetch_v2fly_domains
+
+        class MockGoogleHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/v2fly/google":
+                    lines = [
+                        "google.com",
+                        "adgoogle.net",
+                        "ggoogle.com",
+                        "com.af",
+                        "com.ag",
+                        "google.ad",
+                        "google.ae",
+                        "google.berlin",
+                        "google.co.za",
+                        "google.com.af",
+                        "google.zw",
+                        "achat-followers-instagram.com",
+                        "withgoogle.com",
+                    ]
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write("\n".join(lines).encode("utf-8"))
+                    return
+                if self.path == "/v2fly/many":
+                    lines = [f"svc{i}.com" for i in range(25)]
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write("\n".join(lines).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockGoogleHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_port}/v2fly"
+            direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            # 1) Specific umbrella subdomain (meet.google.com) skips v2fly/google completely
+            res_meet = search_service_domains(
+                "https://meet.google.com/abc-defg-hij",
+                v2fly_base_url=base,
+                opener=direct_opener,
+                use_proxy=False,
+            )
+            self.assertEqual(res_meet.suggestions, [])
+            self.assertEqual(res_meet.already_present, ["meet.google.com"])
+            self.assertEqual(res_meet.sources_used, ["input"])
+
+            # 2) Another umbrella subdomain stays exact and never pulls google.* mirrors
+            res_cal = search_service_domains(
+                "https://calendar.google.com/calendar/u/0/r",
+                v2fly_base_url=base,
+                opener=direct_opener,
+                use_proxy=False,
+            )
+            self.assertEqual([s.domain for s in res_cal.suggestions], ["calendar.google.com"])
+            self.assertEqual(res_cal.sources_used, ["input"])
+
+            # 3) Direct v2fly fetch filters ccTLD mirrors and spam/typosquatting clones
+            google_list, found = fetch_v2fly_domains("google", direct_opener, base_url=base)
+            self.assertTrue(found)
+            self.assertIn("google.com", google_list)
+            self.assertIn("withgoogle.com", google_list)
+            for junk in ("adgoogle.net", "ggoogle.com", "com.af", "google.ad", "google.zw", "google.berlin", "google.co.za", "achat-followers-instagram.com"):
+                self.assertNotIn(junk, google_list)
+
+            # 4) Cap reduced from 60 to 15
+            many_list, _ = fetch_v2fly_domains("many", direct_opener, base_url=base)
+            self.assertEqual(len(many_list), 15)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_happ_killswitch_process_guard_and_service_stop(self) -> None:
+        import src.win_system as ws
+
+        # Path guard: never match ErgoProxy's runtime xray.exe
+        self.assertTrue(ws._is_happ_process("Happ.exe", r"D:\Happ\Happ.exe"))
+        self.assertTrue(ws._is_happ_process("happd.exe", r"D:\Happ\happd.exe"))
+        self.assertTrue(ws._is_happ_process("xray.exe", r"D:\Happ\core\xray.exe"))
+        self.assertTrue(ws._is_happ_process("sing-box.exe", r"D:\Happ\tun\sing-box.exe"))
+        self.assertFalse(ws._is_happ_process("xray.exe", r"C:\Users\u\AppData\Local\ErgoProxy\runtime\xray.exe"))
+        self.assertFalse(ws._is_happ_process("sing-box.exe", r"C:\Tools\Other\sing-box.exe"))
+
+        svc_calls = []
+        term_pids = []
+        svc_state = {"calls": 0}
+
+        def fake_list_services():
+            svc_state["calls"] += 1
+            return [("HappService", "RUNNING")] if svc_state["calls"] == 1 else []
+
+        def fake_subproc_run(cmd, **kwargs):
+            svc_calls.append(cmd)
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        fake_k32 = MagicMock()
+        fake_k32.OpenProcess.side_effect = lambda flags, inherit, pid: pid
+        fake_k32.TerminateProcess.side_effect = lambda h, code: (term_pids.append(h), 1)[1]
+
+        with (
+            patch.object(ws, "_list_happ_services", side_effect=fake_list_services),
+            patch.object(
+                ws,
+                "_find_happ_processes",
+                side_effect=[
+                    [
+                        (1172, "happd.exe", r"D:\Happ\happd.exe"),
+                        (2222, "xray.exe", r"D:\Happ\core\xray.exe"),
+                    ],
+                    [],
+                ],
+            ),
+            patch.object(ws.subprocess, "run", side_effect=fake_subproc_run),
+            patch.object(ws, "_K32", fake_k32),
+            patch.object(ws, "_reset_windows_proxy_enable", return_value=True) as mock_reset,
+        ):
+            res = ws.kill_happ()
+
+        self.assertEqual(res["stopped_services"], ["HappService"])
+        self.assertEqual(res["killed_processes"], ["happd.exe", "xray.exe"])
+        self.assertTrue(res["proxy_reset"])
+        self.assertFalse(res["still_running"])
+        self.assertIn(["sc.exe", "stop", "HappService"], svc_calls)
+        self.assertEqual(term_pids, [1172, 2222])
+        mock_reset.assert_called_once()
+
     def test_monochrome_icons_and_ui_imports(self) -> None:
         raw_bytes: dict[str, bytes] = {}
         for state in ("on", "off", "busy", "tun"):
@@ -1332,7 +1477,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
     def test_version_and_rotating_logging(self) -> None:
         import logging
 
-        self.assertEqual(APP_VERSION, "2.1.2")
+        self.assertEqual(APP_VERSION, "2.1.3")
         trim_working_set()
 
         with tempfile.TemporaryDirectory() as td:

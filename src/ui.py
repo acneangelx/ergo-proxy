@@ -91,6 +91,15 @@ class ErgoWebApi:
             ag_state = raw_ag if isinstance(raw_ag, dict) else {}
         except Exception:
             ag_state = {}
+        try:
+            raw_happ = ctrl.get_happ_status()
+            happ_state = (
+                raw_happ
+                if isinstance(raw_happ, dict)
+                else {"running": False, "services": [], "processes": []}
+            )
+        except Exception:
+            happ_state = {"running": False, "services": [], "processes": []}
         return {
             "version": APP_VERSION,
             "enabled": ctrl.is_enabled,
@@ -116,6 +125,7 @@ class ErgoWebApi:
             "effective_theme": resolve_effective_theme(cfg.theme_mode),
             "window_opacity": cfg.window_opacity,
             "pending_update": _serialize_release(self._app._pending_update),
+            "happ": happ_state,
         }
 
     def get_telemetry(self) -> dict[str, Any]:
@@ -252,6 +262,19 @@ class ErgoWebApi:
         try:
             self._app.controller.open_logs_folder()
             return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def get_happ_status(self) -> dict[str, Any]:
+        try:
+            return {"ok": True, **self._app.controller.get_happ_status()}
+        except Exception as exc:
+            return {"ok": False, "running": False, "services": [], "processes": [], "error": str(exc)}
+
+    def kill_happ(self) -> dict[str, Any]:
+        try:
+            res = self._app.controller.kill_happ()
+            return {"ok": True, **res, "happ": self._app.controller.get_happ_status()}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
