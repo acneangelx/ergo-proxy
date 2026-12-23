@@ -569,10 +569,10 @@ class ErgoController:
                     if self.cfg.proxy_antigravity:
                         self._sync_antigravity_proxy_env(True, server_ips)
                 else:
-                    self.xray.stop()
                     self._update_pac_script(False, [])
                     set_windows_pac(None)
                     self.cfg.dirty_proxy_set = False
+                    self.xray.stop()
                     self.zapret.start(
                         bat_path,
                         self.runtime.zapret_dir(),
@@ -608,8 +608,8 @@ class ErgoController:
         self._active_zapret_exclude_ips = ()
         self._pending_proxy_reload = False
         self._idle_ticks = 0
-        self.zapret.stop()
-        self.xray.stop()
+        # Switch PAC to DIRECT and clear Windows proxy BEFORE stopping xray/zapret
+        # so browsers never hit a dead local proxy port during teardown.
         self._update_pac_script(False, [])
         try:
             set_windows_pac(None)
@@ -621,10 +621,14 @@ class ErgoController:
             or self.cfg.antigravity_env_updated_ts
         ):
             try:
-                set_antigravity_proxy(False)
+                set_antigravity_proxy(False, wait=True)
             except Exception as exc:
                 logger.warning("Failed to clear Antigravity proxy env: %s", exc)
             self.cfg.antigravity_env_updated_ts = 0.0
+        if self.xray.is_running() is True:
+            time.sleep(0.15)
+        self.xray.stop()
+        self.zapret.stop()
         self.cfg.dirty_proxy_set = False
         self.cfg.dirty_ag_proxy_set = False
         self._antigravity_failover_index = None

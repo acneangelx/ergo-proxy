@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -35,9 +36,16 @@ _INTERNET_CONNECTIONS_KEY = _INTERNET_SETTINGS_KEY + r"\Connections"
 _INTERNET_OPTION_REFRESH = 37
 _INTERNET_OPTION_SETTINGS_CHANGED = 39
 _INTERNET_OPTION_PER_CONNECTION_OPTION = 75
+_INTERNET_OPTION_PROXY_SETTINGS_CHANGED = 95
 _INTERNET_PER_CONN_FLAGS = 1
+_INTERNET_PER_CONN_PROXY_SERVER = 2
+_INTERNET_PER_CONN_PROXY_BYPASS = 3
 _INTERNET_PER_CONN_AUTOCONFIG_URL = 4
+_INTERNET_PER_CONN_FLAGS_UI = 10
 _PROXY_TYPE_DIRECT = 1
+_PROXY_TYPE_PROXY = 2
+_PROXY_TYPE_AUTO_PROXY_URL = 4
+_WININET_CONN_VALUES = ("DefaultConnectionSettings", "SavedLegacySettings")
 _HWND_BROADCAST = 0xFFFF
 _WM_SETTINGCHANGE = 0x001A
 _SMTO_ABORTIFHUNG = 0x0002
@@ -761,14 +769,147 @@ def signal_existing_instance(port: int = PAC_PORT) -> None:
         pass
 
 
-def notify_wininet_settings_changed() -> None:
-    """Notify WinINet / browsers immediately about proxy setting updates."""
+_ISO_WININET_DLL = None
+_ISO_WINHTTP_DLL = None
+_ISO_KERNEL32_GLOBAL_DLL = None
+_ISO_USER32_BROADCAST_DLL = None
+
+
+def _get_wininet_dll():
+    """Return an isolated WinINet handle without mutating global ctypes.windll."""
+    global _ISO_WININET_DLL
+    if _ISO_WININET_DLL is None:
+        dll = ctypes.WinDLL("wininet", use_last_error=True)
+        dll.InternetSetOptionW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        dll.InternetSetOptionW.restype = wintypes.BOOL
+        dll.InternetQueryOptionW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        dll.InternetQueryOptionW.restype = wintypes.BOOL
+        _ISO_WININET_DLL = dll
+    return _ISO_WININET_DLL
+
+
+def _get_winhttp_dll():
+    """Return an isolated WinHTTP handle without mutating global ctypes.windll."""
+    global _ISO_WINHTTP_DLL
+    if _ISO_WINHTTP_DLL is None:
+        dll = ctypes.WinDLL("winhttp", use_last_error=True)
+        dll.WinHttpGetIEProxyConfigForCurrentUser.argtypes = [ctypes.c_void_p]
+        dll.WinHttpGetIEProxyConfigForCurrentUser.restype = wintypes.BOOL
+        _ISO_WINHTTP_DLL = dll
+    return _ISO_WINHTTP_DLL
+
+
+def _get_kernel32_global_dll():
+    """Return an isolated kernel32 handle for GlobalFree without mutating ctypes.windll."""
+    global _ISO_KERNEL32_GLOBAL_DLL
+    if _ISO_KERNEL32_GLOBAL_DLL is None:
+        dll = ctypes.WinDLL("kernel32", use_last_error=True)
+        dll.GlobalFree.argtypes = [wintypes.HANDLE]
+        dll.GlobalFree.restype = wintypes.HANDLE
+        _ISO_KERNEL32_GLOBAL_DLL = dll
+    return _ISO_KERNEL32_GLOBAL_DLL
+
+
+def _get_user32_broadcast_dll():
+    """Return an isolated user32 handle for WM_SETTINGCHANGE broadcasts."""
+    global _ISO_USER32_BROADCAST_DLL
+    if _ISO_USER32_BROADCAST_DLL is None:
+        dll = ctypes.WinDLL("user32", use_last_error=True)
+        dll.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        dll.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+        _ISO_USER32_BROADCAST_DLL = dll
+    return _ISO_USER32_BROADCAST_DLL
+
+
+class _WinHttpCurrentUserIEProxyConfig(ctypes.Structure):
+    _fields_ = [
+        ("fAutoDetect", wintypes.BOOL),
+        ("lpszAutoConfigUrl", ctypes.c_void_p),
+        ("lpszProxy", ctypes.c_void_p),
+        ("lpszProxyBypass", ctypes.c_void_p),
+    ]
+
+
+def get_winhttp_ie_proxy_config() -> dict[str, object]:
+    """Read current-user IE/WinHTTP proxy config (used by Firefox/WinHTTP)."""
+    result: dict[str, object] = {
+        "auto_detect": False,
+        "auto_config_url": None,
+        "proxy": None,
+        "proxy_bypass": None,
+    }
     try:
-        wininet = ctypes.windll.wininet
-        wininet.InternetSetOptionW(0, _INTERNET_OPTION_SETTINGS_CHANGED, 0, 0)
-        wininet.InternetSetOptionW(0, _INTERNET_OPTION_REFRESH, 0, 0)
+        cfg = _WinHttpCurrentUserIEProxyConfig()
+        winhttp = _get_winhttp_dll()
+        if not winhttp.WinHttpGetIEProxyConfigForCurrentUser(ctypes.byref(cfg)):
+            return result
+        kernel32 = _get_kernel32_global_dll()
+        result["auto_detect"] = bool(cfg.fAutoDetect)
+        for field_name, out_key in (
+            ("lpszAutoConfigUrl", "auto_config_url"),
+            ("lpszProxy", "proxy"),
+            ("lpszProxyBypass", "proxy_bypass"),
+        ):
+            ptr = getattr(cfg, field_name)
+            if ptr:
+                try:
+                    text = ctypes.wstring_at(ptr)
+                    result[out_key] = text or None
+                finally:
+                    kernel32.GlobalFree(wintypes.HANDLE(ptr))
+    except Exception as exc:
+        logger.debug("WinHttpGetIEProxyConfigForCurrentUser failed: %s", exc)
+    return result
+
+
+def _broadcast_internet_settings_change() -> None:
+    try:
+        res = ctypes.c_size_t(0)
+        _get_user32_broadcast_dll().SendMessageTimeoutW(
+            _HWND_BROADCAST,
+            _WM_SETTINGCHANGE,
+            0,
+            "Internet Settings",
+            _SMTO_ABORTIFHUNG,
+            300,
+            ctypes.byref(res),
+        )
+    except Exception as exc:
+        logger.debug("WM_SETTINGCHANGE (Internet Settings) failed: %s", exc)
+
+
+def notify_wininet_settings_changed() -> None:
+    """Notify WinINet / WinHTTP / browsers immediately about proxy setting updates."""
+    try:
+        wininet = _get_wininet_dll()
+        wininet.InternetSetOptionW(None, _INTERNET_OPTION_PROXY_SETTINGS_CHANGED, None, 0)
+        wininet.InternetSetOptionW(None, _INTERNET_OPTION_SETTINGS_CHANGED, None, 0)
+        wininet.InternetSetOptionW(None, _INTERNET_OPTION_REFRESH, None, 0)
     except Exception as exc:
         logger.warning("InternetSetOptionW failed: %s", exc)
+    threading.Thread(
+        target=_broadcast_internet_settings_change,
+        name="ErgoInetBroadcast",
+        daemon=True,
+    ).start()
 
 
 class _InternetPerConnOptionValue(ctypes.Union):
@@ -796,30 +937,172 @@ class _InternetPerConnOptionList(ctypes.Structure):
     ]
 
 
-def _reset_wininet_connection_to_direct() -> None:
-    """Clear cached WinINet connection flags/PAC URL left in DefaultConnectionSettings."""
+class _InternetPerConnOptionQueryValue(ctypes.Union):
+    _fields_ = [
+        ("dwValue", wintypes.DWORD),
+        ("pszValue", ctypes.c_void_p),
+        ("ftValue", wintypes.FILETIME),
+    ]
+
+
+class _InternetPerConnOptionQuery(ctypes.Structure):
+    _fields_ = [
+        ("dwOption", wintypes.DWORD),
+        ("value", _InternetPerConnOptionQueryValue),
+    ]
+
+
+class _InternetPerConnOptionQueryList(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("pszConnection", wintypes.LPWSTR),
+        ("dwOptionCount", wintypes.DWORD),
+        ("dwOptionError", wintypes.DWORD),
+        ("pOptions", ctypes.POINTER(_InternetPerConnOptionQuery)),
+    ]
+
+
+def get_wininet_per_connection_state() -> dict[str, object]:
+    """Read current WinINet per-connection proxy state (read-only)."""
+    result: dict[str, object] = {
+        "ok": False,
+        "flags": 0,
+        "proxy": None,
+        "auto_config_url": None,
+    }
     try:
-        opts = (_InternetPerConnOption * 2)()
+        opts = (_InternetPerConnOptionQuery * 3)()
         opts[0].dwOption = _INTERNET_PER_CONN_FLAGS
-        opts[0].value.dwValue = _PROXY_TYPE_DIRECT
-        opts[1].dwOption = _INTERNET_PER_CONN_AUTOCONFIG_URL
-        opts[1].value.pszValue = None
-        option_list = _InternetPerConnOptionList()
-        option_list.dwSize = ctypes.sizeof(_InternetPerConnOptionList)
+        opts[1].dwOption = _INTERNET_PER_CONN_PROXY_SERVER
+        opts[2].dwOption = _INTERNET_PER_CONN_AUTOCONFIG_URL
+        option_list = _InternetPerConnOptionQueryList()
+        option_list.dwSize = ctypes.sizeof(_InternetPerConnOptionQueryList)
         option_list.pszConnection = None
-        option_list.dwOptionCount = 2
+        option_list.dwOptionCount = 3
         option_list.dwOptionError = 0
         option_list.pOptions = opts
-        wininet = ctypes.windll.wininet
-        wininet.InternetSetOptionW.restype = wintypes.BOOL
-        wininet.InternetSetOptionW(
-            None,
-            _INTERNET_OPTION_PER_CONNECTION_OPTION,
-            ctypes.byref(option_list),
-            ctypes.sizeof(option_list),
+        buf_size = wintypes.DWORD(ctypes.sizeof(option_list))
+        wininet = _get_wininet_dll()
+        ok = bool(
+            wininet.InternetQueryOptionW(
+                None,
+                _INTERNET_OPTION_PER_CONNECTION_OPTION,
+                ctypes.byref(option_list),
+                ctypes.byref(buf_size),
+            )
         )
+        if not ok:
+            return result
+        kernel32 = _get_kernel32_global_dll()
+        result["ok"] = True
+        result["flags"] = int(opts[0].value.dwValue)
+        for idx, out_key in ((1, "proxy"), (2, "auto_config_url")):
+            ptr = opts[idx].value.pszValue
+            if ptr:
+                try:
+                    text = ctypes.wstring_at(ptr)
+                    result[out_key] = text or None
+                finally:
+                    kernel32.GlobalFree(wintypes.HANDLE(ptr))
     except Exception as exc:
-        logger.debug("Failed to reset WinINet connection PAC state: %s", exc)
+        logger.debug("InternetQueryOptionW(PER_CONNECTION_OPTION) failed: %s", exc)
+    return result
+
+
+def _set_wininet_per_connection_pac(pac_url: str | None) -> bool:
+    """Apply or clear per-connection WinINet PAC/proxy settings via InternetSetOptionW."""
+    try:
+        wininet = _get_wininet_dll()
+        flags = (_PROXY_TYPE_DIRECT | _PROXY_TYPE_AUTO_PROXY_URL) if pac_url else _PROXY_TYPE_DIRECT
+        # Keep string buffers alive for the duration of InternetSetOptionW.
+        # Pass "" (not None) when clearing so WinINet explicitly wipes values.
+        pac_str = str(pac_url).strip() if pac_url else ""
+        empty = ""
+
+        def _invoke(clear_manual_proxy: bool) -> tuple[bool, int, int]:
+            count = 4 if (not pac_url and clear_manual_proxy) else 2
+            opts = (_InternetPerConnOption * count)()
+            opts[0].dwOption = _INTERNET_PER_CONN_FLAGS
+            opts[0].value.dwValue = flags
+            opts[1].dwOption = _INTERNET_PER_CONN_AUTOCONFIG_URL
+            opts[1].value.pszValue = pac_str
+            if count == 4:
+                opts[2].dwOption = _INTERNET_PER_CONN_PROXY_SERVER
+                opts[2].value.pszValue = empty
+                opts[3].dwOption = _INTERNET_PER_CONN_PROXY_BYPASS
+                opts[3].value.pszValue = empty
+            option_list = _InternetPerConnOptionList()
+            option_list.dwSize = ctypes.sizeof(_InternetPerConnOptionList)
+            option_list.pszConnection = None
+            option_list.dwOptionCount = count
+            option_list.dwOptionError = 0
+            option_list.pOptions = opts
+            ctypes.set_last_error(0)
+            ok = bool(
+                wininet.InternetSetOptionW(
+                    None,
+                    _INTERNET_OPTION_PER_CONNECTION_OPTION,
+                    ctypes.byref(option_list),
+                    ctypes.sizeof(option_list),
+                )
+            )
+            return ok, ctypes.get_last_error(), int(option_list.dwOptionError)
+
+        ok, err, opt_err = _invoke(clear_manual_proxy=True)
+        if not ok and not pac_url:
+            ok, err, opt_err = _invoke(clear_manual_proxy=False)
+        if not ok:
+            logger.warning(
+                "InternetSetOptionW(PER_CONNECTION_OPTION, pac=%s) failed: winerr=%s opt_err=%s",
+                bool(pac_url),
+                err,
+                opt_err,
+            )
+        return ok
+    except Exception as exc:
+        logger.warning("Failed to update WinINet connection PAC state: %s", exc)
+        return False
+
+
+def _reset_wininet_connection_to_direct() -> bool:
+    """Clear cached WinINet connection flags/PAC URL left in DefaultConnectionSettings."""
+    return _set_wininet_per_connection_pac(None)
+
+
+def _build_direct_connection_settings_blob(existing: bytes = b"") -> bytes:
+    """Build a minimal Windows WinINet 0x46 direct connection settings REG_BINARY record."""
+    counter = 1
+    if len(existing) >= 12 and struct.unpack_from("<I", existing, 0)[0] == 0x46:
+        counter = struct.unpack_from("<I", existing, 4)[0]
+    next_counter = (counter + 1) & 0xFFFFFFFF
+    header = struct.pack("<IIIIII", 0x46, next_counter, _PROXY_TYPE_DIRECT, 0, 0, 0)
+    return header + (b"\x00" * 32)
+
+
+def _force_clear_wininet_connection_blobs() -> None:
+    """Rewrite DefaultConnectionSettings and SavedLegacySettings directly to PROXY_TYPE_DIRECT."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            _INTERNET_CONNECTIONS_KEY,
+            0,
+            winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
+        ) as key:
+            for value_name in _WININET_CONN_VALUES:
+                exists = False
+                existing = b""
+                try:
+                    raw, kind = winreg.QueryValueEx(key, value_name)
+                    exists = True
+                    if kind == winreg.REG_BINARY and isinstance(raw, (bytes, bytearray)):
+                        existing = bytes(raw)
+                except FileNotFoundError:
+                    exists = False
+                if value_name == "DefaultConnectionSettings" or exists:
+                    new_blob = _build_direct_connection_settings_blob(existing)
+                    winreg.SetValueEx(key, value_name, 0, winreg.REG_BINARY, new_blob)
+    except OSError as exc:
+        logger.warning("Failed to force-clear WinINet connection blobs: %s", exc)
 
 
 def get_windows_pac_url() -> str | None:
@@ -858,7 +1141,33 @@ def is_ergoproxy_pac_url(url: str | None) -> bool:
     return path.endswith("/proxy.pac") or path == "/"
 
 
-def _read_wininet_connection_bytes() -> bytes:
+def _is_local_manual_proxy(proxy_server: str | None) -> bool:
+    """Return True when ProxyServer points to any loopback address (127.0.0.1/localhost/[::1])."""
+    if not proxy_server:
+        return False
+    text = str(proxy_server).strip().lower()
+    if not text:
+        return False
+    return any(host in text for host in ("127.0.0.1", "localhost", "[::1]"))
+
+
+def _is_ergoproxy_manual_proxy(proxy_server: str | None) -> bool:
+    """Return True when ProxyServer points to ErgoProxy's local HTTP/SOCKS listener."""
+    if not proxy_server:
+        return False
+    text = str(proxy_server).strip().lower()
+    if not text:
+        return False
+    targets = (
+        f"127.0.0.1:{HTTP_PORT}",
+        f"localhost:{HTTP_PORT}",
+        f"127.0.0.1:{SOCKS_PORT}",
+        f"localhost:{SOCKS_PORT}",
+    )
+    return any(target in text for target in targets)
+
+
+def _read_wininet_connection_bytes(value_name: str = "DefaultConnectionSettings") -> bytes:
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
@@ -866,7 +1175,7 @@ def _read_wininet_connection_bytes() -> bytes:
             0,
             winreg.KEY_QUERY_VALUE,
         ) as key:
-            value, kind = winreg.QueryValueEx(key, "DefaultConnectionSettings")
+            value, kind = winreg.QueryValueEx(key, value_name)
     except (FileNotFoundError, OSError):
         return b""
     if kind != winreg.REG_BINARY or not isinstance(value, (bytes, bytearray)):
@@ -878,40 +1187,97 @@ def has_stale_ergoproxy_pac() -> bool:
     """Detect leftover AutoConfigURL or cached WinINet connection state from ErgoProxy."""
     if is_ergoproxy_pac_url(get_windows_pac_url()):
         return True
-    data = _read_wininet_connection_bytes()
-    if not data:
-        return False
     markers = (
         f"127.0.0.1:{PAC_PORT}/proxy.pac",
         f"localhost:{PAC_PORT}/proxy.pac",
         f"[::1]:{PAC_PORT}/proxy.pac",
     )
-    for marker in markers:
-        if marker.encode("ascii") in data or marker.encode("utf-16le") in data:
-            return True
+    for value_name in _WININET_CONN_VALUES:
+        data = _read_wininet_connection_bytes(value_name)
+        if not data:
+            continue
+        for marker in markers:
+            if marker.encode("ascii") in data or marker.encode("utf-16le") in data:
+                return True
     return False
 
 
 def set_windows_pac(pac_url: str | None) -> None:
-    """Set or remove Windows AutoConfigURL (PAC) for the current user."""
+    """Set or remove Windows AutoConfigURL (PAC) for the current user.
+
+    WinINet per-connection blobs (Connections\\DefaultConnectionSettings &
+    SavedLegacySettings) are always updated BEFORE HKCU\\...\\Internet Settings so
+    Firefox's RegNotifyChangeKeyValue watcher reads already-updated state instead
+    of re-caching a stale PAC URL or dead loopback proxy.
+    """
+    if pac_url:
+        _set_wininet_per_connection_pac(pac_url)
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            _INTERNET_SETTINGS_KEY,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, pac_url)
+            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+        notify_wininet_settings_changed()
+        return
+
+    # 1) Clear WinINet per-connection flags/PAC/proxy FIRST (before touching Internet Settings).
+    ok = _set_wininet_per_connection_pac(None)
+
+    # 2) Verify WinINet/WinHTTP/registry state right now and force-rewrite binary blobs
+    #    before firing RegNotifyChangeKeyValue on Internet Settings.
+    wininet_state = get_wininet_per_connection_state()
+    winhttp_state = get_winhttp_ie_proxy_config()
+    wininet_stale = bool(
+        wininet_state.get("ok")
+        and (
+            wininet_state.get("flags") != _PROXY_TYPE_DIRECT
+            or bool(wininet_state.get("auto_config_url"))
+            or _is_local_manual_proxy(str(wininet_state.get("proxy") or ""))
+        )
+    )
+    winhttp_stale = is_ergoproxy_pac_url(
+        str(winhttp_state.get("auto_config_url") or "")
+    ) or _is_local_manual_proxy(str(winhttp_state.get("proxy") or ""))
+    if (not ok) or has_stale_ergoproxy_pac() or wininet_stale or winhttp_stale:
+        logger.warning(
+            "WinINet PAC reset left stale state (api_ok=%s, wininet=%s, winhttp=%s); rewriting connection blobs",
+            ok,
+            wininet_state,
+            winhttp_state,
+        )
+        _force_clear_wininet_connection_blobs()
+
+    # 3) LAST: mutate HKCU\...\Internet Settings so Firefox's RegNotifyChangeKeyValue
+    #    observes the already-cleared DefaultConnectionSettings & SavedLegacySettings.
     with winreg.OpenKey(
         winreg.HKEY_CURRENT_USER,
         _INTERNET_SETTINGS_KEY,
         0,
-        winreg.KEY_SET_VALUE,
+        winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
     ) as key:
-        if pac_url:
-            winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, pac_url)
-        else:
+        try:
+            winreg.DeleteValue(key, "AutoConfigURL")
+        except FileNotFoundError:
+            pass
+        try:
+            proxy_server, _kind = winreg.QueryValueEx(key, "ProxyServer")
+        except FileNotFoundError:
+            proxy_server = None
+        if _is_local_manual_proxy(proxy_server):
             try:
-                winreg.DeleteValue(key, "AutoConfigURL")
+                winreg.DeleteValue(key, "ProxyServer")
             except FileNotFoundError:
                 pass
-    if not pac_url:
-        # Also rewrite DefaultConnectionSettings flags/PAC URL; deleting the registry
-        # value alone leaves the old local PAC URL cached for WinINet/Firefox.
-        _reset_wininet_connection_to_direct()
+        winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+
+    # 4) Notify WinINet/WinHTTP/browsers and log final post-disable proxy state.
     notify_wininet_settings_changed()
+    final_wininet = get_wininet_per_connection_state()
+    final_winhttp = get_winhttp_ie_proxy_config()
+    logger.info("Windows proxy cleared: wininet=%s winhttp=%s", final_wininet, final_winhttp)
 
 
 def build_no_proxy_value(extra_hosts: Iterable[str] = ()) -> str:
@@ -932,8 +1298,8 @@ def build_no_proxy_value(extra_hosts: Iterable[str] = ()) -> str:
 
 def _broadcast_environment_change() -> None:
     try:
-        res = ctypes.c_ulong(0)
-        ctypes.windll.user32.SendMessageTimeoutW(
+        res = ctypes.c_size_t(0)
+        _get_user32_broadcast_dll().SendMessageTimeoutW(
             _HWND_BROADCAST,
             _WM_SETTINGCHANGE,
             0,
@@ -991,6 +1357,7 @@ def set_antigravity_proxy(
     enabled: bool,
     proxy_url: str = f"http://127.0.0.1:{HTTP_PORT}",
     extra_no_proxy: Iterable[str] = (),
+    wait: bool = False,
 ) -> bool:
     """Set or remove Antigravity proxy env vars in HKCU\\Environment and notify Windows.
 
@@ -1036,11 +1403,14 @@ def set_antigravity_proxy(
             pass
 
     changed = old_values != desired
-    threading.Thread(
+    broadcaster = threading.Thread(
         target=_broadcast_environment_change,
         name="ErgoEnvBroadcast",
         daemon=True,
-    ).start()
+    )
+    broadcaster.start()
+    if wait:
+        broadcaster.join(timeout=0.35)
     return changed
 
 

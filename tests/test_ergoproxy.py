@@ -1477,7 +1477,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
     def test_version_and_rotating_logging(self) -> None:
         import logging
 
-        self.assertEqual(APP_VERSION, "2.1.3")
+        self.assertEqual(APP_VERSION, "2.1.5")
         trim_working_set()
 
         with tempfile.TemporaryDirectory() as td:
@@ -2849,6 +2849,197 @@ class PacStaleCleanupTests(unittest.TestCase):
                 m_ag.assert_called_once_with(False)
                 self.assertFalse(ctrl.cfg.dirty_ag_proxy_set)
                 self.assertEqual(ctrl.cfg.antigravity_env_updated_ts, 0.0)
+
+    def test_build_direct_connection_settings_blob(self) -> None:
+        import struct
+        import src.win_system as win_mod
+
+        existing = bytes.fromhex(
+            "46000000b701000005000000000000000000000024000000"
+            + b"http://127.0.0.1:17810/proxy.pac?v=3".hex()
+            + "00" * 32
+        )
+        self.assertEqual(len(existing), 92)
+        direct = win_mod._build_direct_connection_settings_blob(existing)
+        self.assertEqual(len(direct), 56)
+        ver, cnt, flags, proxy_len, bypass_len, pac_len = struct.unpack_from("<IIIIII", direct, 0)
+        self.assertEqual(ver, 0x46)
+        self.assertEqual(cnt, 0x1B8)
+        self.assertEqual(flags, 1)
+        self.assertEqual((proxy_len, bypass_len, pac_len), (0, 0, 0))
+        self.assertNotIn(b"17810/proxy.pac", direct)
+        self.assertNotIn("17810/proxy.pac".encode("utf-16le"), direct)
+
+        fallback = win_mod._build_direct_connection_settings_blob(b"corrupt")
+        ver2, cnt2, flags2, p2, b2, u2 = struct.unpack_from("<IIIIII", fallback, 0)
+        self.assertEqual((ver2, cnt2, flags2, p2, b2, u2), (0x46, 2, 1, 0, 0, 0))
+
+    def test_has_stale_ergoproxy_pac_checks_saved_legacy_settings(self) -> None:
+        import src.win_system as win_mod
+
+        def _fake_read(value_name: str = "DefaultConnectionSettings") -> bytes:
+            if value_name == "SavedLegacySettings":
+                return b"\x00" * 20 + b"http://127.0.0.1:17810/proxy.pac?v=3" + b"\x00" * 10
+            return b"\x46\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00" + b"\x00" * 44
+
+        with (
+            patch.object(win_mod, "get_windows_pac_url", return_value=None),
+            patch.object(win_mod, "_read_wininet_connection_bytes", side_effect=_fake_read),
+        ):
+            self.assertTrue(has_stale_ergoproxy_pac())
+
+    def test_set_windows_pac_none_triggers_binary_fallback_when_stale(self) -> None:
+        import src.win_system as win_mod
+
+        clean_wininet = {"ok": True, "flags": 1, "proxy": None, "auto_config_url": None}
+        clean_winhttp = {"auto_detect": False, "auto_config_url": None, "proxy": None, "proxy_bypass": None}
+
+        # Case 1: API returns False -> forces blob rewrite BEFORE Internet Settings update
+        for proxy_val in ("127.0.0.1:17809", "127.0.0.1:10809"):
+            order: list[str] = []
+            fake_key = MagicMock()
+            fake_key.__enter__.return_value = fake_key
+            fake_key.__exit__.return_value = False
+
+            def _del(_k, name, _o=order):
+                _o.append(f"del:{name}")
+                if name == "AutoConfigURL":
+                    raise FileNotFoundError
+
+            def _set(_k, name, _r, _t, val, _o=order):
+                _o.append(f"set:{name}={val}")
+
+            with (
+                patch.object(win_mod.winreg, "OpenKey", return_value=fake_key),
+                patch.object(win_mod.winreg, "DeleteValue", side_effect=_del),
+                patch.object(win_mod.winreg, "QueryValueEx", return_value=(proxy_val, 1)),
+                patch.object(win_mod.winreg, "SetValueEx", side_effect=_set),
+                patch.object(
+                    win_mod,
+                    "_set_wininet_per_connection_pac",
+                    side_effect=lambda u, _o=order: (_o.append(f"wininet_set:{u}"), False)[1],
+                ),
+                patch.object(win_mod, "has_stale_ergoproxy_pac", return_value=False),
+                patch.object(win_mod, "get_wininet_per_connection_state", return_value=clean_wininet),
+                patch.object(win_mod, "get_winhttp_ie_proxy_config", return_value=clean_winhttp),
+                patch.object(
+                    win_mod,
+                    "_force_clear_wininet_connection_blobs",
+                    side_effect=lambda _o=order: _o.append("force_blobs"),
+                ) as m_force,
+                patch.object(
+                    win_mod,
+                    "notify_wininet_settings_changed",
+                    side_effect=lambda _o=order: _o.append("notify"),
+                ) as m_notify,
+            ):
+                win_mod.set_windows_pac(None)
+                m_force.assert_called_once()
+                m_notify.assert_called_once()
+                self.assertEqual(
+                    order,
+                    [
+                        "wininet_set:None",
+                        "force_blobs",
+                        "del:AutoConfigURL",
+                        "del:ProxyServer",
+                        "set:ProxyEnable=0",
+                        "notify",
+                    ],
+                )
+
+        # Case 2: API returns True but WinHTTP still reports ErgoProxy PAC -> forces blob rewrite before registry write
+        order2: list[str] = []
+        fake_key2 = MagicMock()
+        fake_key2.__enter__.return_value = fake_key2
+        fake_key2.__exit__.return_value = False
+        with (
+            patch.object(win_mod.winreg, "OpenKey", return_value=fake_key2),
+            patch.object(win_mod.winreg, "DeleteValue", side_effect=FileNotFoundError),
+            patch.object(win_mod.winreg, "QueryValueEx", side_effect=FileNotFoundError),
+            patch.object(win_mod.winreg, "SetValueEx", side_effect=lambda _k, n, _r, _t, v: order2.append(f"set:{n}={v}")),
+            patch.object(
+                win_mod,
+                "_set_wininet_per_connection_pac",
+                side_effect=lambda u: (order2.append(f"wininet_set:{u}"), True)[1],
+            ),
+            patch.object(win_mod, "has_stale_ergoproxy_pac", return_value=False),
+            patch.object(win_mod, "get_wininet_per_connection_state", return_value=clean_wininet),
+            patch.object(
+                win_mod,
+                "get_winhttp_ie_proxy_config",
+                return_value={"auto_detect": False, "auto_config_url": "http://127.0.0.1:17810/proxy.pac?v=3", "proxy": None, "proxy_bypass": None},
+            ),
+            patch.object(win_mod, "_force_clear_wininet_connection_blobs", side_effect=lambda: order2.append("force_blobs")) as m_force,
+            patch.object(win_mod, "notify_wininet_settings_changed", side_effect=lambda: order2.append("notify")) as m_notify,
+        ):
+            win_mod.set_windows_pac(None)
+            m_force.assert_called_once()
+            m_notify.assert_called_once()
+            self.assertEqual(order2, ["wininet_set:None", "force_blobs", "set:ProxyEnable=0", "notify"])
+
+        # Case 3: Remote corporate ProxyServer is NOT deleted, only ProxyEnable=0 is cleared
+        fake_key3 = MagicMock()
+        fake_key3.__enter__.return_value = fake_key3
+        fake_key3.__exit__.return_value = False
+        deleted: list[str] = []
+        with (
+            patch.object(win_mod.winreg, "OpenKey", return_value=fake_key3),
+            patch.object(win_mod.winreg, "DeleteValue", side_effect=lambda _k, n: deleted.append(n)),
+            patch.object(win_mod.winreg, "QueryValueEx", return_value=("proxy.corp.example:8080", 1)),
+            patch.object(win_mod.winreg, "SetValueEx") as m_set,
+            patch.object(win_mod, "_set_wininet_per_connection_pac", return_value=True),
+            patch.object(win_mod, "has_stale_ergoproxy_pac", return_value=False),
+            patch.object(win_mod, "get_wininet_per_connection_state", return_value=clean_wininet),
+            patch.object(win_mod, "get_winhttp_ie_proxy_config", return_value=clean_winhttp),
+            patch.object(win_mod, "_force_clear_wininet_connection_blobs") as m_force,
+            patch.object(win_mod, "notify_wininet_settings_changed"),
+        ):
+            win_mod.set_windows_pac(None)
+            self.assertNotIn("ProxyServer", deleted)
+            m_set.assert_any_call(fake_key3, "ProxyEnable", 0, win_mod.winreg.REG_DWORD, 0)
+            m_force.assert_not_called()
+
+    def test_cleanup_on_stop_clears_pac_before_stopping_xray(self) -> None:
+        order: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            save_config(AppConfig(dirty_proxy_set=True, proxy_antigravity=True), cfg_path)
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", side_effect=lambda url: order.append(f"pac:{url}")),
+                patch.object(ctrl_mod, "set_antigravity_proxy", side_effect=lambda en, **kw: order.append(f"ag:{en}")),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl._update_pac_script = lambda enabled, ips: order.append(f"script:{enabled}")
+                ctrl.xray = MagicMock()
+                ctrl.xray.stop.side_effect = lambda: order.append("xray_stop")
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.stop.side_effect = lambda: order.append("zapret_stop")
+                ctrl._cleanup_on_stop()
+        self.assertEqual(
+            order,
+            ["script:False", "pac:None", "ag:False", "xray_stop", "zapret_stop"],
+        )
+
+    def test_pac_http_server_sends_strict_no_cache_headers(self) -> None:
+        srv = PacServer(port=18811)
+        srv.set_script(generate_pac_script(proxy_enabled=False))
+        srv.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(srv.pac_url, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(
+                    resp.headers.get("Cache-Control"),
+                    "no-store, no-cache, must-revalidate, max-age=0",
+                )
+                self.assertEqual(resp.headers.get("Pragma"), "no-cache")
+                self.assertEqual(resp.headers.get("Expires"), "0")
+                self.assertEqual(resp.headers.get("Connection"), "close")
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

@@ -171,7 +171,10 @@ class PacServer:
                         "application/x-ns-proxy-autoconfig; charset=utf-8",
                     )
                     self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                    self.send_header("Pragma", "no-cache")
+                    self.send_header("Expires", "0")
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(body)
                     return
