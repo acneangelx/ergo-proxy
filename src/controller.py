@@ -608,9 +608,17 @@ class ErgoController:
         self._active_zapret_exclude_ips = ()
         self._pending_proxy_reload = False
         self._idle_ticks = 0
-        # Switch PAC to DIRECT and clear Windows proxy BEFORE stopping xray/zapret
-        # so browsers never hit a dead local proxy port during teardown.
+        # Switch PAC to DIRECT first. If the local PAC server is running and proxy was active,
+        # push the bumped DIRECT PAC URL briefly so Firefox's nsPACMan replaces its cached
+        # proxy script with DIRECT before we remove AutoConfigURL and stop xray.
+        was_proxy_active = bool(self._enabled or self.cfg.dirty_proxy_set)
         self._update_pac_script(False, [])
+        if was_proxy_active and self.pac_server.is_running() is True:
+            try:
+                set_windows_pac(self.pac_server.pac_url)
+                time.sleep(0.15)
+            except Exception as exc:
+                logger.warning("Failed to push DIRECT PAC transition: %s", exc)
         try:
             set_windows_pac(None)
         except Exception as exc:

@@ -297,6 +297,7 @@ _HAPP_EXACT_PROCESS_NAMES = frozenset(
         "happd.exe",
         "happ-diag.exe",
         "happ-tcping.exe",
+        "tun2proxy.exe",
         "tun2proxy-bin.exe",
         "udpgw-server.exe",
     }
@@ -417,18 +418,32 @@ def _find_happ_processes() -> list[tuple[int, str, str]]:
 
 
 def _reset_windows_proxy_enable() -> bool:
-    """Clear leftover manual ProxyEnable=1 (e.g. from Happ) without touching AutoConfigURL."""
+    """Clear leftover manual ProxyEnable=1, loopback ProxyServer, and WinINet proxy flags (e.g. from Happ)."""
     if sys.platform != "win32":
         return False
     try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            _INTERNET_SETTINGS_KEY,
-            0,
-            winreg.KEY_SET_VALUE,
-        ) as key:
-            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-        notify_wininet_settings_changed()
+        cur_pac = get_windows_pac_url()
+        if cur_pac and is_ergoproxy_pac_url(cur_pac):
+            _set_wininet_per_connection_pac(cur_pac)
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                _INTERNET_SETTINGS_KEY,
+                0,
+                winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
+            ) as key:
+                try:
+                    proxy_server, _kind = winreg.QueryValueEx(key, "ProxyServer")
+                except FileNotFoundError:
+                    proxy_server = None
+                if _is_local_manual_proxy(proxy_server):
+                    try:
+                        winreg.DeleteValue(key, "ProxyServer")
+                    except FileNotFoundError:
+                        pass
+                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+            notify_wininet_settings_changed()
+        else:
+            set_windows_pac(None)
         return True
     except Exception as exc:
         logger.debug("_reset_windows_proxy_enable error: %s", exc)

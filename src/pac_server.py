@@ -36,7 +36,7 @@ def generate_pac_script(
     if not proxy_enabled:
         return "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n"
 
-    proxy_ret = f"PROXY 127.0.0.1:{http_port}; SOCKS5 127.0.0.1:{socks_port}"
+    proxy_ret = f"PROXY 127.0.0.1:{http_port}; SOCKS5 127.0.0.1:{socks_port}; DIRECT"
     direct_js = _domain_table_js(ALWAYS_DIRECT_DOMAINS)
     custom_js = _domain_table_js(list(custom_domains))
     default_js = _domain_table_js(DEFAULT_PROXY_DOMAINS)

@@ -376,7 +376,7 @@ class PacAndConfigTests(unittest.TestCase):
             + "for (const [host, expected] of vectors) {\n"
             + "  const res = FindProxyForURL('https://' + host + '/', host);\n"
             + "  const ok = expected === 'PROXY'\n"
-            + "    ? (res === 'PROXY 127.0.0.1:17809; SOCKS5 127.0.0.1:17808' && !res.includes('DIRECT'))\n"
+            + "    ? res === 'PROXY 127.0.0.1:17809; SOCKS5 127.0.0.1:17808; DIRECT'\n"
             + "    : res === 'DIRECT';\n"
             + "  if (!ok) { console.error('FAIL', host, 'expected', expected, 'got', res); process.exit(1); }\n"
             + "}\n"
@@ -1170,6 +1170,8 @@ class V130RefactorTests(unittest.TestCase):
         # Path guard: never match ErgoProxy's runtime xray.exe
         self.assertTrue(ws._is_happ_process("Happ.exe", r"D:\Happ\Happ.exe"))
         self.assertTrue(ws._is_happ_process("happd.exe", r"D:\Happ\happd.exe"))
+        self.assertTrue(ws._is_happ_process("tun2proxy.exe", r"D:\Happ\tun2\tun2proxy.exe"))
+        self.assertTrue(ws._is_happ_process("tun2proxy-bin.exe", r"D:\Happ\tun2\tun2proxy-bin.exe"))
         self.assertTrue(ws._is_happ_process("xray.exe", r"D:\Happ\core\xray.exe"))
         self.assertTrue(ws._is_happ_process("sing-box.exe", r"D:\Happ\tun\sing-box.exe"))
         self.assertFalse(ws._is_happ_process("xray.exe", r"C:\Users\u\AppData\Local\ErgoProxy\runtime\xray.exe"))
@@ -1477,7 +1479,7 @@ class V200ReliabilityAndPerfTests(unittest.TestCase):
     def test_version_and_rotating_logging(self) -> None:
         import logging
 
-        self.assertEqual(APP_VERSION, "2.1.5")
+        self.assertEqual(APP_VERSION, "2.1.6")
         trim_working_set()
 
         with tempfile.TemporaryDirectory() as td:
@@ -2301,7 +2303,7 @@ class AntigravityNetworkAndControllerTests(unittest.TestCase):
             + f"const vectors = {json.dumps(vectors)};\n"
             + "for (const [host, expected] of vectors) {\n"
             + "  const res = FindProxyForURL('https://' + host + '/', host);\n"
-            + "  const ok = expected === 'PROXY' ? res.indexOf('PROXY') === 0 && !res.includes('DIRECT') : res === 'DIRECT';\n"
+            + "  const ok = expected === 'PROXY' ? res === 'PROXY 127.0.0.1:17809; SOCKS5 127.0.0.1:17808; DIRECT' : res === 'DIRECT';\n"
             + "  if (!ok) { console.error('FAIL', host, expected, res); process.exit(1); }\n"
             + "}\n"
             + "console.log('AG_PAC_OK', vectors.length);\n"
@@ -3000,26 +3002,94 @@ class PacStaleCleanupTests(unittest.TestCase):
             m_set.assert_any_call(fake_key3, "ProxyEnable", 0, win_mod.winreg.REG_DWORD, 0)
             m_force.assert_not_called()
 
+    def test_reset_windows_proxy_enable_cases(self) -> None:
+        import src.win_system as ws
+
+        # Case 1: no ErgoProxy PAC active -> delegates to set_windows_pac(None)
+        with (
+            patch.object(ws, "get_windows_pac_url", return_value=None),
+            patch.object(ws, "set_windows_pac") as m_clear,
+            patch.object(ws, "_set_wininet_per_connection_pac") as m_wininet,
+        ):
+            self.assertTrue(ws._reset_windows_proxy_enable())
+            m_clear.assert_called_once_with(None)
+            m_wininet.assert_not_called()
+
+        # Case 2: ErgoProxy PAC active -> re-asserts PAC in WinINet, deletes loopback ProxyServer, sets ProxyEnable=0
+        pac_url = f"http://127.0.0.1:{ws.PAC_PORT}/proxy.pac?v=3"
+        fake_key = MagicMock()
+        fake_key.__enter__.return_value = fake_key
+        fake_key.__exit__.return_value = False
+        deleted: list[str] = []
+        with (
+            patch.object(ws, "get_windows_pac_url", return_value=pac_url),
+            patch.object(ws, "_set_wininet_per_connection_pac") as m_wininet,
+            patch.object(ws, "set_windows_pac") as m_clear,
+            patch.object(ws.winreg, "OpenKey", return_value=fake_key),
+            patch.object(ws.winreg, "QueryValueEx", return_value=("127.0.0.1:10809", ws.winreg.REG_SZ)),
+            patch.object(ws.winreg, "DeleteValue", side_effect=lambda k, name: deleted.append(name)),
+            patch.object(ws.winreg, "SetValueEx") as m_set,
+            patch.object(ws, "notify_wininet_settings_changed") as m_notify,
+        ):
+            self.assertTrue(ws._reset_windows_proxy_enable())
+            m_clear.assert_not_called()
+            m_wininet.assert_called_once_with(pac_url)
+            self.assertEqual(deleted, ["ProxyServer"])
+            m_set.assert_called_once_with(fake_key, "ProxyEnable", 0, ws.winreg.REG_DWORD, 0)
+            m_notify.assert_called_once()
+
     def test_cleanup_on_stop_clears_pac_before_stopping_xray(self) -> None:
-        order: list[str] = []
+        direct_pac_url = "http://127.0.0.1:17810/proxy.pac?v=2"
+
+        # Case 1: pac_server running and proxy was active -> two-phase DIRECT PAC push then clear
+        order1: list[str] = []
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "config.json"
             save_config(AppConfig(dirty_proxy_set=True, proxy_antigravity=True), cfg_path)
             with (
                 patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
                 patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
-                patch.object(ctrl_mod, "set_windows_pac", side_effect=lambda url: order.append(f"pac:{url}")),
-                patch.object(ctrl_mod, "set_antigravity_proxy", side_effect=lambda en, **kw: order.append(f"ag:{en}")),
+                patch.object(ctrl_mod, "set_windows_pac", side_effect=lambda url: order1.append(f"pac:{url}")),
+                patch.object(ctrl_mod, "set_antigravity_proxy", side_effect=lambda en, **kw: order1.append(f"ag:{en}")),
+                patch.object(ctrl_mod.time, "sleep"),
             ):
                 ctrl = ctrl_mod.ErgoController()
-                ctrl._update_pac_script = lambda enabled, ips: order.append(f"script:{enabled}")
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.is_running.return_value = True
+                ctrl.pac_server.pac_url = direct_pac_url
+                ctrl._update_pac_script = lambda enabled, ips: order1.append(f"script:{enabled}")
                 ctrl.xray = MagicMock()
-                ctrl.xray.stop.side_effect = lambda: order.append("xray_stop")
+                ctrl.xray.stop.side_effect = lambda: order1.append("xray_stop")
                 ctrl.zapret = MagicMock()
-                ctrl.zapret.stop.side_effect = lambda: order.append("zapret_stop")
+                ctrl.zapret.stop.side_effect = lambda: order1.append("zapret_stop")
                 ctrl._cleanup_on_stop()
         self.assertEqual(
-            order,
+            order1,
+            ["script:False", f"pac:{direct_pac_url}", "pac:None", "ag:False", "xray_stop", "zapret_stop"],
+        )
+
+        # Case 2: pac_server not running -> skips phase-1 PAC push
+        order2: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            save_config(AppConfig(dirty_proxy_set=True, proxy_antigravity=True), cfg_path)
+            with (
+                patch.object(ctrl_mod, "load_config", lambda: load_config(cfg_path)),
+                patch.object(ctrl_mod, "save_config", lambda cfg: save_config(cfg, cfg_path)),
+                patch.object(ctrl_mod, "set_windows_pac", side_effect=lambda url: order2.append(f"pac:{url}")),
+                patch.object(ctrl_mod, "set_antigravity_proxy", side_effect=lambda en, **kw: order2.append(f"ag:{en}")),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl.pac_server = MagicMock()
+                ctrl.pac_server.is_running.return_value = False
+                ctrl._update_pac_script = lambda enabled, ips: order2.append(f"script:{enabled}")
+                ctrl.xray = MagicMock()
+                ctrl.xray.stop.side_effect = lambda: order2.append("xray_stop")
+                ctrl.zapret = MagicMock()
+                ctrl.zapret.stop.side_effect = lambda: order2.append("zapret_stop")
+                ctrl._cleanup_on_stop()
+        self.assertEqual(
+            order2,
             ["script:False", "pac:None", "ag:False", "xray_stop", "zapret_stop"],
         )
 
