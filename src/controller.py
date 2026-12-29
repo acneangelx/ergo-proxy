@@ -50,6 +50,7 @@ from .constants import (
     WATCHDOG_INTERVAL_SEC,
     WATCHDOG_MAX_RESTARTS,
     WATCHDOG_WINDOW_SEC,
+    XRAY_DIRECT_DOMAINS,
 )
 from .pac_server import PacServer, generate_pac_script
 from .runtime_manager import RuntimeManager
@@ -91,6 +92,18 @@ logger = logging.getLogger("ErgoProxy")
 
 _AG_RESTART_RATE_LIMIT_SEC = 20.0
 _AG_FAILOVER_RATE_LIMIT_SEC = 15.0
+
+
+def _xray_direct_overrides(domains: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Return sorted unique custom domains that override XRAY_DIRECT_DOMAINS."""
+    matched: set[str] = set()
+    for raw_dom in domains:
+        dom = (raw_dom or "").strip().lower().lstrip(".")
+        if not dom:
+            continue
+        if any(dom == d or dom.endswith(f".{d}") for d in XRAY_DIRECT_DOMAINS):
+            matched.add(dom)
+    return tuple(sorted(matched))
 
 
 def setup_logging(log_path: Path = LOG_PATH) -> None:
@@ -321,6 +334,7 @@ class ErgoController:
             "tun_enabled": self._game_vpn_enabled,
             "tun_routes": self._game_vpn_routes if self._game_vpn_routes else None,
             "server_ips": server_ips,
+            "custom_domains": list(self.cfg.custom_domains),
         }
         if preferred is not None:
             kwargs["preferred_node_index"] = preferred
@@ -895,6 +909,7 @@ class ErgoController:
 
     def set_custom_domains(self, raw_domains: list[str]) -> list[str]:
         with self._lock:
+            old_overrides = _xray_direct_overrides(self.cfg.custom_domains)
             cleaned = normalize_domain_list(raw_domains)
             self.cfg.custom_domains = cleaned
             save_config(self.cfg)
@@ -902,6 +917,8 @@ class ErgoController:
                 server_ips = extract_server_ips(self.cfg.cached_vless_links)
                 self._update_pac_script(True, server_ips)
                 set_windows_pac(self.pac_server.pac_url)
+                if _xray_direct_overrides(cleaned) != old_overrides:
+                    self._reload_active_proxy()
             return cleaned
 
     def set_show_cs2_on_main(self, show: bool) -> None:

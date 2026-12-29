@@ -380,6 +380,7 @@ def build_xray_config(
     tun_routes: list[str] | None = None,
     server_ips: list[str] | None = None,
     preferred_node_index: int | None = None,
+    custom_domains: list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """Build complete Xray JSON config with local SOCKS5/HTTP inbounds and optional Wintun TUN.
 
@@ -444,6 +445,20 @@ def build_xray_config(
         else ({"balancerTag": "proxy-bal"} if use_balancer else {"outboundTag": "node-0"})
     )
 
+    proxy_custom_domains: list[str] = []
+    seen_custom_domains: set[str] = set()
+    for raw_dom in custom_domains or ():
+        dom = (raw_dom or "").strip().lower().lstrip(".")
+        if not dom or dom in seen_custom_domains:
+            continue
+        try:
+            ipaddress.ip_address(dom)
+            continue
+        except ValueError:
+            pass
+        seen_custom_domains.add(dom)
+        proxy_custom_domains.append(dom)
+
     rules: list[dict] = [
         {
             "type": "field",
@@ -456,12 +471,23 @@ def build_xray_config(
             "domain": [f"domain:{d}" for d in ANTIGRAVITY_PROXY_HOSTS],
             **antigravity_outbound,
         },
+    ]
+    # User custom domains override XRAY_DIRECT_DOMAINS (matching PAC priority).
+    if proxy_custom_domains:
+        rules.append(
+            {
+                "type": "field",
+                "domain": [f"domain:{d}" for d in proxy_custom_domains],
+                **antigravity_outbound,
+            }
+        )
+    rules.append(
         {
             "type": "field",
             "domain": [f"domain:{d}" for d in XRAY_DIRECT_DOMAINS],
             "outboundTag": "direct",
-        },
-    ]
+        }
+    )
 
     if tun_enabled:
         routes = list(tun_routes) if tun_routes else ["0.0.0.0/0"]

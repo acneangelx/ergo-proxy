@@ -242,6 +242,78 @@ class SubscriptionAndXrayTests(unittest.TestCase):
         self.assertEqual(vless_nodes[0]["tag"], "node-0")
         self.assertEqual(vless_nodes[0]["streamSettings"]["network"], "grpc")
 
+    def test_custom_domains_override_xray_direct_domains(self) -> None:
+        cfg_single = build_xray_config([SAMPLE_XHTTP], custom_domains=["socket.by", "198.51.100.77"])
+        rules = cfg_single["routing"]["rules"]
+        custom_idx = next(
+            i for i, r in enumerate(rules) if "domain:socket.by" in r.get("domain", [])
+        )
+        direct_idx = next(
+            i for i, r in enumerate(rules) if "domain:by" in r.get("domain", [])
+        )
+        self.assertLess(custom_idx, direct_idx)
+        self.assertEqual(rules[custom_idx]["outboundTag"], "node-0")
+        self.assertEqual(rules[direct_idx]["outboundTag"], "direct")
+        self.assertNotIn("domain:198.51.100.77", rules[custom_idx]["domain"])
+
+        if XRAY_EXE.is_file():
+            tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8")
+            try:
+                json.dump(cfg_single, tmp)
+                tmp.close()
+                res = subprocess.run(
+                    [str(XRAY_EXE), "run", "-test", "-c", tmp.name],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIn("Configuration OK", res.stdout + res.stderr)
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+
+        cfg_bal = build_xray_config([SAMPLE_XHTTP, SAMPLE_GRPC], custom_domains=["socket.by"])
+        bal_rule = next(r for r in cfg_bal["routing"]["rules"] if "domain:socket.by" in r.get("domain", []))
+        self.assertEqual(bal_rule.get("balancerTag"), "proxy-bal")
+
+        cfg_pin = build_xray_config(
+            [SAMPLE_XHTTP, SAMPLE_GRPC],
+            preferred_node_index=1,
+            custom_domains=["socket.by"],
+        )
+        pin_rule = next(r for r in cfg_pin["routing"]["rules"] if "domain:socket.by" in r.get("domain", []))
+        self.assertEqual(pin_rule.get("outboundTag"), "node-1")
+
+        # Verify controller reloads Xray only when XRAY_DIRECT_DOMAINS overrides change
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "config.json"
+            with (
+                patch.object(ctrl_mod, "load_config", return_value=AppConfig(cached_vless_links=[SAMPLE_XHTTP])),
+                patch.object(ctrl_mod, "save_config"),
+                patch.object(ctrl_mod, "extract_server_ips", return_value=["198.51.100.10"]),
+                patch.object(ctrl_mod, "set_windows_pac"),
+            ):
+                ctrl = ctrl_mod.ErgoController()
+                ctrl._enabled = True
+                ctrl._update_pac_script = MagicMock()
+                ctrl._reload_active_proxy = MagicMock()
+
+                # Ordinary domain: PAC updated, Xray not reloaded
+                ctrl.set_custom_domains(["example.com"])
+                ctrl._reload_active_proxy.assert_not_called()
+
+                # Adding .by domain: Xray reloaded
+                ctrl.set_custom_domains(["example.com", "socket.by"])
+                self.assertEqual(ctrl._reload_active_proxy.call_count, 1)
+
+                # Removing .by domain: Xray reloaded again
+                ctrl.set_custom_domains(["example.com"])
+                self.assertEqual(ctrl._reload_active_proxy.call_count, 2)
+                self.assertFalse(cfg_path.exists())
+
 
 class ZapretParserTests(unittest.TestCase):
     def test_all_24_strategies_parse_cleanly(self) -> None:
